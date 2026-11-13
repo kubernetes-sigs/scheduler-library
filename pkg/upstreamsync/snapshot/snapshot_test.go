@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -3544,6 +3545,273 @@ func TestSchedulePods_FilterExtenderPercentageOfNodesToScore(t *testing.T) {
 			}
 			if got := counter.scored.Load(); got != 0 {
 				t.Errorf("Score plugin saw %d nodes, want 0", got)
+			}
+		})
+	}
+}
+
+type fakePodGroupPostFilterPlugin struct {
+	result *fwk.PodGroupPostFilterResult
+}
+
+var _ fwk.PodGroupPostFilterPlugin = (*fakePodGroupPostFilterPlugin)(nil)
+
+func (p *fakePodGroupPostFilterPlugin) Name() string {
+	return "FakePodGroupPostFilter"
+}
+
+func (p *fakePodGroupPostFilterPlugin) PodGroupPostFilter(
+	_ context.Context,
+	_ fwk.PodGroupCycleState,
+	_ fwk.PodGroupInfo,
+	_ fwk.PodGroupSchedulingFunc,
+) (*fwk.PodGroupPostFilterResult, *fwk.Status) {
+	return p.result, fwk.NewStatus(fwk.Success)
+}
+
+func TestScheduleWorkload_UsesPodGroupPostFilterResult(t *testing.T) {
+	ctx := t.Context()
+
+	node1 := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "4",
+		v1.ResourceMemory: "8Gi",
+		v1.ResourcePods:   "10",
+	}).Obj()
+
+	v1Pod := makeScheduledTestPod("v1-pod", "node1", "", "4")
+	v1Victim := &testVictim{name: "v1", pods: []*v1.Pod{v1Pod}}
+	gangPG := testutils.MakeGangPodGroup("gang-pg", "", 1)
+
+	plugin := &fakePodGroupPostFilterPlugin{}
+	profileMap, snap, err := ft.SetupSnapshotTestWithPodGroups(
+		ctx,
+		t,
+		[]*v1.Pod{v1Pod},
+		[]*v1.Node{node1},
+		[]*schedulingv1beta1.PodGroup{gangPG},
+		nil,
+		ft.WithProfileModifier(func(prof *schedulerapi.KubeSchedulerProfile) {
+			prof.Plugins.PodGroupPostFilter.Enabled = []schedulerapi.Plugin{{Name: plugin.Name()}}
+		}),
+		ft.WithOutOfTreeRegistry(frameworkruntime.Registry{
+			plugin.Name(): func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+				return plugin, nil
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("SetupSnapshotTestWithPodGroups failed: %v", err)
+	}
+
+	cs := New(snap, profileMap, 0)
+	opts := ScheduleWorkloadOptions{
+		WorkloadPreemptionOptions: WorkloadPreemptionOptions{
+			PotentialVictims: slices.Values([]PreemptionVictim{v1Victim}),
+		},
+	}
+
+	makeResult := func(nominatingInfos map[string]*fwk.NominatingInfo) *fwk.PodGroupPostFilterResult {
+		if nominatingInfos == nil {
+			return &fwk.PodGroupPostFilterResult{}
+		}
+		m := make(map[types.NamespacedName]*fwk.NominatingInfo, len(nominatingInfos))
+		for name, ni := range nominatingInfos {
+			m[types.NamespacedName{Namespace: metav1.NamespaceDefault, Name: name}] = ni
+		}
+		return &fwk.PodGroupPostFilterResult{NominatingInfos: m}
+	}
+
+	type expectedResult struct {
+		statusCode           fwk.Code
+		waitingForPreemption bool
+		victimNames          []string
+		selectedNodes        map[string]string
+	}
+
+	tests := []struct {
+		name                   string
+		podNames               []string
+		existingNominatedNodes map[string]string
+		postFilterResult       *fwk.PodGroupPostFilterResult
+		wantResult             expectedResult
+	}{
+		{
+			name:     "ModeOverride sets SelectedNodeName from NominatingInfo",
+			podNames: []string{"w-pod"},
+			postFilterResult: makeResult(map[string]*fwk.NominatingInfo{
+				"w-pod": {NominatedNodeName: "node1", NominatingMode: fwk.ModeOverride},
+			}),
+			wantResult: expectedResult{
+				statusCode:           fwk.Unschedulable,
+				waitingForPreemption: true,
+				victimNames:          []string{"v1"},
+				selectedNodes:        map[string]string{"w-pod": "node1"},
+			},
+		},
+		{
+			name:                   "ModeOverride overrides existing pod NominatedNodeName",
+			podNames:               []string{"w-pod"},
+			existingNominatedNodes: map[string]string{"w-pod": "old-node"},
+			postFilterResult: makeResult(map[string]*fwk.NominatingInfo{
+				"w-pod": {NominatedNodeName: "node1", NominatingMode: fwk.ModeOverride},
+			}),
+			wantResult: expectedResult{
+				statusCode:           fwk.Unschedulable,
+				waitingForPreemption: true,
+				victimNames:          []string{"v1"},
+				selectedNodes:        map[string]string{"w-pod": "node1"},
+			},
+		},
+		{
+			name:                   "ModeNoop preserves existing pod NominatedNodeName",
+			podNames:               []string{"w-pod"},
+			existingNominatedNodes: map[string]string{"w-pod": "existing-node"},
+			postFilterResult: makeResult(map[string]*fwk.NominatingInfo{
+				"w-pod": {NominatingMode: fwk.ModeNoop},
+			}),
+			wantResult: expectedResult{
+				statusCode:           fwk.Unschedulable,
+				waitingForPreemption: true,
+				victimNames:          []string{"v1"},
+				selectedNodes:        map[string]string{"w-pod": "existing-node"},
+			},
+		},
+		{
+			name:                   "ModeOverride with empty NominatedNodeName excludes pod from PodResults",
+			podNames:               []string{"w-pod-1", "w-pod-2"},
+			existingNominatedNodes: map[string]string{"w-pod-1": "old-node"},
+			postFilterResult: makeResult(map[string]*fwk.NominatingInfo{
+				"w-pod-1": {NominatedNodeName: "", NominatingMode: fwk.ModeOverride},
+				"w-pod-2": {NominatedNodeName: "node1", NominatingMode: fwk.ModeOverride},
+			}),
+			wantResult: expectedResult{
+				statusCode:           fwk.Unschedulable,
+				waitingForPreemption: true,
+				victimNames:          []string{"v1"},
+				selectedNodes:        map[string]string{"w-pod-2": "node1"},
+			},
+		},
+		{
+			name:     "ModeNoop with empty existing NominatedNodeName excludes pod from PodResults",
+			podNames: []string{"w-pod-1", "w-pod-2"},
+			postFilterResult: makeResult(map[string]*fwk.NominatingInfo{
+				"w-pod-1": {NominatingMode: fwk.ModeNoop},
+				"w-pod-2": {NominatedNodeName: "node1", NominatingMode: fwk.ModeOverride},
+			}),
+			wantResult: expectedResult{
+				statusCode:           fwk.Unschedulable,
+				waitingForPreemption: true,
+				victimNames:          []string{"v1"},
+				selectedNodes:        map[string]string{"w-pod-2": "node1"},
+			},
+		},
+		{
+			name:                   "Pod omitted from NominatingInfos is excluded from PodResults",
+			podNames:               []string{"w-pod-1", "w-pod-2"},
+			existingNominatedNodes: map[string]string{"w-pod-1": "old-node"},
+			postFilterResult: makeResult(map[string]*fwk.NominatingInfo{
+				"w-pod-2": {NominatedNodeName: "node1", NominatingMode: fwk.ModeOverride},
+			}),
+			wantResult: expectedResult{
+				statusCode:           fwk.Unschedulable,
+				waitingForPreemption: true,
+				victimNames:          []string{"v1"},
+				selectedNodes:        map[string]string{"w-pod-2": "node1"},
+			},
+		},
+		{
+			name:                   "Pod with nil NominatingInfo is excluded from PodResults",
+			podNames:               []string{"w-pod-1", "w-pod-2"},
+			existingNominatedNodes: map[string]string{"w-pod-1": "old-node"},
+			postFilterResult: makeResult(map[string]*fwk.NominatingInfo{
+				"w-pod-1": nil,
+				"w-pod-2": {NominatedNodeName: "node1", NominatingMode: fwk.ModeOverride},
+			}),
+			wantResult: expectedResult{
+				statusCode:           fwk.Unschedulable,
+				waitingForPreemption: true,
+				victimNames:          []string{"v1"},
+				selectedNodes:        map[string]string{"w-pod-2": "node1"},
+			},
+		},
+		{
+			name:             "nil PodGroupPostFilterResult returns Error",
+			podNames:         []string{"w-pod"},
+			postFilterResult: nil,
+			wantResult:       expectedResult{statusCode: fwk.Error},
+		},
+		{
+			name:             "nil NominatingInfos returns Error",
+			podNames:         []string{"w-pod"},
+			postFilterResult: makeResult(nil),
+			wantResult:       expectedResult{statusCode: fwk.Error},
+		},
+		{
+			name:             "empty NominatingInfos returns Error",
+			podNames:         []string{"w-pod"},
+			postFilterResult: makeResult(map[string]*fwk.NominatingInfo{}),
+			wantResult:       expectedResult{statusCode: fwk.Error},
+		},
+		{
+			name:     "all NominatingInfos nil returns Error",
+			podNames: []string{"w-pod-1", "w-pod-2"},
+			postFilterResult: makeResult(map[string]*fwk.NominatingInfo{
+				"w-pod-1": nil,
+				"w-pod-2": nil,
+			}),
+			wantResult: expectedResult{statusCode: fwk.Error},
+		},
+		{
+			name:                   "ModeOverride with empty NominatedNodeName for all pods returns Error",
+			podNames:               []string{"w-pod"},
+			existingNominatedNodes: map[string]string{"w-pod": "old-node"},
+			postFilterResult: makeResult(map[string]*fwk.NominatingInfo{
+				"w-pod": {NominatedNodeName: "", NominatingMode: fwk.ModeOverride},
+			}),
+			wantResult: expectedResult{statusCode: fwk.Error},
+		},
+		{
+			name:     "ModeNoop with empty existing NominatedNodeName for all pods returns Error",
+			podNames: []string{"w-pod"},
+			postFilterResult: makeResult(map[string]*fwk.NominatingInfo{
+				"w-pod": {NominatingMode: fwk.ModeNoop},
+			}),
+			wantResult: expectedResult{statusCode: fwk.Error},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pods := make([]*v1.Pod, 0, len(tt.podNames))
+			podsByName := make(map[string]*v1.Pod, len(tt.podNames))
+			for _, name := range tt.podNames {
+				pod := testutils.MakePod(name, "gang-pg", "4")
+				pod.Status.NominatedNodeName = tt.existingNominatedNodes[name]
+				pods = append(pods, pod)
+				podsByName[name] = pod
+			}
+			plugin.result = tt.postFilterResult
+
+			result := cs.ScheduleWorkload(ctx, pods, opts)
+			got := expectedResult{
+				statusCode:           result.Status.Code(),
+				waitingForPreemption: result.WaitingForPreemption,
+				victimNames:          victimNames(result.PreemptionVictims),
+			}
+			if len(result.PodResults) > 0 {
+				got.selectedNodes = make(map[string]string, len(result.PodResults))
+				for _, pRes := range result.PodResults {
+					if pRes.Pod != podsByName[pRes.Pod.Name] || pRes.Status != nil {
+						t.Errorf("PodResult = %+v, want input pod pointer for %s with Status=nil", pRes, pRes.Pod.Name)
+					}
+					if _, dup := got.selectedNodes[pRes.Pod.Name]; dup {
+						t.Errorf("duplicate PodResult for pod %s", pRes.Pod.Name)
+					}
+					got.selectedNodes[pRes.Pod.Name] = pRes.SelectedNodeName
+				}
+			}
+			if diff := cmp.Diff(tt.wantResult, got, cmp.AllowUnexported(expectedResult{})); diff != "" {
+				t.Errorf("ScheduleWorkload() result mismatch (-want +got) (status: %v):\n%s", result.Status, diff)
 			}
 		})
 	}
