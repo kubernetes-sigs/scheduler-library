@@ -29,7 +29,9 @@ import (
 )
 
 // EvaluateWorkloadPreemption finds the minimal prefix of victims from opts.PotentialVictims
-// that allows the workload to fit and then reprieves unneeded victims in reverse order.
+// (yielded in preemption preference order, most preferred for preemption first) that allows
+// the workload to fit, and then reprieves unneeded victims in reverse preemption preference
+// order (least preferred for preemption first).
 // It uses exponential and binary search (with reprieval disabled) to locate the minimal
 // fitting prefix, followed by a final reprieval pass on the minimal winning prefix.
 // Because exponential search doubles the prefix size at each step, it may pull more
@@ -38,7 +40,8 @@ import (
 // If opts.PreemptionFilter is set, it tracks active victims in the prefix and uses MayFit
 // as a fast pre-check to skip probing prefixes or attempting victim reprievals that cannot
 // satisfy external constraints. When opts.PreemptionFilter is nil, this pre-check is skipped.
-// It returns the PodGroupPostFilterResult from the final pass along with the victims that were not reprieved.
+// It returns the PodGroupPostFilterResult from the final pass along with the exact caller-provided
+// victims from opts.PotentialVictims that were not reprieved.
 func EvaluateWorkloadPreemption(
 	ctx context.Context,
 	schedFramework *upstreampreemption.PreemptionFramework,
