@@ -193,7 +193,7 @@ type WorkloadSchedulingResult struct {
 	WaitingForPreemption bool
 
 	// PreemptionVictims is the final set of new victims determined by the scheduling algorithm to be required for the workload to fit.
-	// It is a subset of victims specified in [WorkloadPreemptionOptions.PotentialVictims] (excluding [WorkloadPreemptionOptions.CommittedVictims]),
+	// It is a subset of the exact caller-provided instances from [WorkloadPreemptionOptions.PotentialVictims] (excluding [WorkloadPreemptionOptions.CommittedVictims]),
 	// and is empty when the workload fits without preemption (Pass 1) or by waiting only on CommittedVictims (Pass 2).
 	PreemptionVictims []PreemptionVictim
 }
