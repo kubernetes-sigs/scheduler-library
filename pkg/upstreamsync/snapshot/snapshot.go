@@ -66,6 +66,9 @@ type ClusterSnapshot struct {
 	// handles unusable, i.e. whenever the state they would be restoring into is no longer the one
 	// they were taken from. Unpreempt compares it with the value recorded in the handle.
 	stateVersionForPreemption uint64
+	// batchCycle and batchCyclePlacement number the scheduling cycles that opportunistic batching keys its cache on
+	batchCycle          int64
+	batchCyclePlacement *fwk.Placement
 }
 
 // undoLog is a stack of the operations reverting the mutations applied to the snapshot, most
@@ -192,7 +195,7 @@ func (s *ClusterSnapshot) CanSchedulePod(ctx context.Context, pod *v1.Pod, place
 		CycleState: state,
 	}
 
-	sched := upstreamsync.NewScheduler(s.schedulerSnapshot, 0, 0, nil)
+	sched := upstreamsync.NewScheduler(s.schedulerSnapshot, 0, nil)
 	err = s.schedulerSnapshot.AssumePlacement(placement)
 	if err != nil {
 		return FeasibilityResult{}, fmt.Errorf("failed to assume placement: %w", err)
@@ -292,7 +295,9 @@ func (s *ClusterSnapshot) schedulePods(ctx context.Context, pods iter.Seq[*v1.Po
 
 	result := make([]SchedulingResult, 0)
 
-	currentCycle := int64(0)
+	// A ranking cached in an earlier call may be out of date, as the snapshot may have changed in
+	// between. Starting a new cycle keeps this call from reusing it.
+	s.newBatchCycle()
 
 	err = s.schedulerSnapshot.AssumePlacement(placement)
 	if err != nil {
@@ -300,13 +305,18 @@ func (s *ClusterSnapshot) schedulePods(ctx context.Context, pods iter.Seq[*v1.Po
 	}
 	defer s.schedulerSnapshot.ForgetPlacement()
 	for pod := range pods {
+		// Each pod is a scheduling cycle of its own, as in kube-scheduler, so the cycle moves by 1, which
+		// the batch reads as the next pod. The pods are signed too, so first fit is all that keeps batching
+		// from giving hints here: it scores no nodes, which leaves no ranking to reuse.
+		// WithBatchCycleInvalidator isn't needed here, as this call takes pods off nodes only after the loop, and every call starts a new cycle.
+		s.batchCycle++
 		sched := upstreamsync.NewScheduler(
 			s.schedulerSnapshot,
-			currentCycle,
 			0,
 			nil,
 			upstreamsync.WithFirstFit(),
 			upstreamsync.WithAlgorithmPercentageOfNodesToScore(s.percentageOfNodesToScore),
+			upstreamsync.WithCurrentCycleProvider(s.currentBatchCycle),
 		)
 
 		res, revertFn, err := scheduleOnePod(ctx, s.profiles, sched, pod)
@@ -332,8 +342,6 @@ func (s *ClusterSnapshot) schedulePods(ctx context.Context, pods iter.Seq[*v1.Po
 				return result, nil
 			}
 		}
-
-		currentCycle++
 	}
 
 	return result, nil
@@ -488,6 +496,9 @@ func (s *ClusterSnapshot) Unpreempt(u *Unpreemption) ([]*v1.Pod, error) {
 // CompositePodGroup when using topology-aware scheduling or composite hierarchies). Custom scheduler
 // profiles should keep the GangScheduling plugin enabled (via MultiPoint or Permit, which registers its
 // PlacementFeasible extension point) for gang and basic quorum enforcement.
+//
+// With the OpportunisticBatching feature gate on, passes 1 and 2 batch like kube-scheduler: a pod with the
+// same signature as the previous pod reuses that pod's node ranking. Batching never changes the result.
 func (s *ClusterSnapshot) ScheduleWorkload(ctx context.Context, pods []*v1.Pod, opts ScheduleWorkloadOptions) (result WorkloadSchedulingResult) {
 	if len(pods) == 0 {
 		return WorkloadSchedulingResult{Status: fwk.NewStatus(fwk.Success)}
@@ -530,9 +541,17 @@ func (s *ClusterSnapshot) ScheduleWorkload(ctx context.Context, pods []*v1.Pod, 
 		return WorkloadSchedulingResult{Status: fwk.AsStatus(err)}
 	}
 
+	// A ranking cached in an earlier call may be out of date, as the snapshot may have changed in
+	// between. Starting a new cycle keeps this call from reusing it.
+	s.newBatchCycle()
+
 	// First, try scheduling without preemption with the nodes occupied by committed victims filtered out.
 	// Fit here means the workload doesn't need to wait for preemption.
-	sched := upstreamsync.NewScheduler(s.schedulerSnapshot, 0, 0, nil, upstreamsync.WithAlgorithmPercentageOfNodesToScore(s.percentageOfNodesToScore))
+	sched := upstreamsync.NewScheduler(s.schedulerSnapshot, 0, nil,
+		upstreamsync.WithAlgorithmPercentageOfNodesToScore(s.percentageOfNodesToScore),
+		upstreamsync.WithCurrentCycleProvider(s.currentBatchCycle),
+		upstreamsync.WithBatchCycleInvalidator(s.newBatchCycle),
+	)
 	rootCycleState := framework.NewCycleState()
 	err = preemption.SetCommittedVictimsInCycleState(rootCycleState, opts.CommittedVictims)
 	if err != nil {
@@ -559,6 +578,8 @@ func (s *ClusterSnapshot) ScheduleWorkload(ctx context.Context, pods []*v1.Pod, 
 	// Fit here means the workload needs to wait for preemption of CommittedVictims.
 	if len(opts.CommittedVictims) > 0 {
 		rootCycleState = framework.NewCycleState()
+		// Pass 1 filtered out the committed victims' nodes and undid its placements.
+		s.newBatchCycle()
 		initialResult = s.scheduleWorkloadWithoutPreemption(ctx, sched, schedFramework, rootCycleState, podGroupInfo, opts)
 		if initialResult.Status.IsSuccess() {
 			initialResult.Status = fwk.NewStatus(fwk.Unschedulable, "waiting for preemption of committed victims")
@@ -609,6 +630,32 @@ func (s *ClusterSnapshot) addUnscheduledPodGroupMembers(ctx context.Context, pod
 		s.undoLog.registerOperation(revertFn)
 	}
 	return unscheduledPodsRevertFns, nil
+}
+
+// currentBatchCycle is the cycle provider of the Schedulers that ScheduleWorkload and schedulePods build.
+//
+// Opportunistic batching caches a node ranking in the frameworks of s.profiles, which outlive any
+// call, and hands it to the next pod with the same signature when that pod's cycle equals the
+// previous pod's (one pod group cycle) or follows it. As in kube-scheduler, the pods of a group
+// share one cycle, which stays put while the snapshot only changes by the pods being placed, and
+// schedulePods moves the cycle by 1 for each of its pods. Wherever a ranking can go stale, newBatchCycle
+// moves the cycle by 2, as 1 would read as the next pod: at every call and pass, whenever another
+// placement is assumed, and whenever the Scheduler of ScheduleWorkload forgets pod it placed via
+// batchCycleInvalidator, as the pod group algorithm undoes every placement it tries and every group that fails.
+func (s *ClusterSnapshot) currentBatchCycle() int64 {
+	if placement := s.schedulerSnapshot.GetPlacement(); placement != s.batchCyclePlacement {
+		s.batchCyclePlacement = placement
+		s.newBatchCycle()
+	}
+	return s.batchCycle
+}
+
+// newBatchCycle keeps the next scheduling attempt from reusing any cached ranking. The batch
+// reuses a ranking only in the cycle it was cached in (one pod group) or the next one, so the
+// cycle skips one: the next attempt then looks like a pod that came after a skipped one, which is
+// how upstream drops a ranking when a pod in between fails or belongs to another profile.
+func (s *ClusterSnapshot) newBatchCycle() {
+	s.batchCycle += 2
 }
 
 func (s *ClusterSnapshot) scheduleWorkloadWithoutPreemption(
@@ -669,6 +716,13 @@ func (s *ClusterSnapshot) workloadPreemption(
 	opts ScheduleWorkloadOptions,
 ) WorkloadSchedulingResult {
 	baseSchedulingFunc := sched.BuildPodGroupSchedulingFunc(schedFramework, podGroupInfo)
+
+	// The search takes candidate victims off the snapshot through its mutation API, not through
+	// the Scheduler, so removing them starts no new batch cycle, and a ranking cached by an earlier
+	// pass or attempt would predate the removal. Kubernetes 1.38 also turns batching off during
+	// PodGroupPostFilter, so that preemption doesn't reuse rankings from the normal pass.
+	sched.SetBatchingDisabled(true)
+	defer sched.SetBatchingDisabled(false)
 
 	// Pull PotentialVictims and run PodGroup preemption with reprieval.
 	assignments, preemptedVictims, status := preemption.EvaluateWorkloadPreemption(

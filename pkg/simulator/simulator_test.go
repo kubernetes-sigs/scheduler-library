@@ -101,6 +101,26 @@ func TestNewSchedulingSimulatorWithNilInformerFactory(t *testing.T) {
 	}
 }
 
+// TestSimulatorProfilesSignPods checks that the Filter plugin the simulator adds to every profile
+// (CommittedVictimPlugin) can sign pods. If it couldn't, the framework would turn signatures off
+// for the whole profile, and opportunistic batching would never apply.
+func TestSimulatorProfilesSignPods(t *testing.T) {
+	ctx := t.Context()
+	sim, err := NewSchedulingSimulator(ctx, minimalConfig(), ReadonlyClient{client: fake.NewClientset()}, nil)
+	if err != nil {
+		t.Fatalf("NewSchedulingSimulator failed: %v", err)
+	}
+	profiles, err := sim.buildProfileMap(ctx, cache.NewEmptySnapshot())
+	if err != nil {
+		t.Fatalf("buildProfileMap failed: %v", err)
+	}
+	for name, profile := range profiles.Map {
+		if profile.SignPod(ctx, &v1.Pod{Spec: v1.PodSpec{SchedulerName: name}}) == nil {
+			t.Errorf("Profile %q signed no pod, so opportunistic batching can never apply to it", name)
+		}
+	}
+}
+
 func TestNewClusterState(t *testing.T) {
 	tests := []struct {
 		name      string

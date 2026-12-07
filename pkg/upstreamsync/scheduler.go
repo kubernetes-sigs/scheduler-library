@@ -87,16 +87,34 @@ type ScheduleResult = scheduler.ScheduleResult
 // UPSTREAM-DIFF: replaces scheduler.Scheduler and the scheduler.SchedulingAlgorithm it holds,
 // keeping only the fields the scheduling algorithm reads. The library has no scheduler cache (the
 // snapshot is mutated directly), no scheduling queue and no scheduler-level extenders (they are
-// taken from the framework), so those fields are absent. currentCycle and nextStartNodeIndex are
-// supplied by the caller instead of being owned and advanced by a long-running scheduler, because
-// each simulation drives its own sequence of scheduling cycles.
+// taken from the framework), so those fields are absent. nextStartNodeIndex is supplied by the
+// caller instead of being owned and advanced by a long-running scheduler, because each simulation
+// drives its own sequence of scheduling cycles; for the same reason the cycle number comes from
+// the caller's cycle provider. batchingDisabled, podSignatures and batchCycleInvalidator are
+// library-only: the framework has no switch to turn batching off for preemption, the library has
+// no scheduling queue to sign pods, and upstream keeps cached rankings when it forgets pods (see
+// WithBatchCycleInvalidator).
 type Scheduler struct {
 	nodeInfoSnapshot         *cache.Snapshot
-	currentCycle             int64
 	nextStartNodeIndex       int
 	percentageOfNodesToScore int32
 	firstFit                 bool
 	cache                    cache.Cache
+
+	// cycleProvider reports the current scheduling cycle counter. It is used by opportunistic
+	// batching to key and reuse scoring state and node hints strictly across consecutive cycles.
+	cycleProvider func() int64
+	// batchCycleInvalidator is called whenever a pod is forgotten from the snapshot. It ends the
+	// current batch cycle, so that opportunistic batching drops the rankings it cached before.
+	batchCycleInvalidator func()
+	batchingDisabled      bool
+	podSignatures         map[podSignatureKey]fwk.PodSignature
+}
+
+// podSignatureKey identifies a pod signed by a profile.
+type podSignatureKey struct {
+	profile string
+	pod     *v1.Pod
 }
 
 type schedulerOptions struct {
@@ -225,21 +243,49 @@ func WithFirstFit() AlgorithmOption {
 	}
 }
 
+// WithCurrentCycleProvider supplies the function reporting the scheduling cycle the
+// algorithm is running in. Only opportunistic batching consumes it: the batch keys
+// its cached scoring state by cycle number and reuses that state only across
+// consecutive cycles. Without this option the algorithm does not batch at all,
+// rather than batching against a synthetic counter that would make unrelated pods
+// look consecutive.
+//
+// UPSTREAM-DIFF: configures Scheduler instead of SchedulingAlgorithm.
+func WithCurrentCycleProvider(cycleProvider func() int64) AlgorithmOption {
+	return func(sched *Scheduler) {
+		sched.cycleProvider = cycleProvider
+	}
+}
+
+// WithBatchCycleInvalidator supplies the function that ends the current batch cycle, which the
+// algorithm calls to invalidate the batch whenever it forgets a pod it assumed in the snapshot,
+// as the pod group algorithm does for every placement it tries and for every group that fails.
+// Opportunistic batching re-checks only the node it chose last, so a ranking it cached before
+// then may lack the nodes those pods freed, or rank them on stale scores. The function must
+// move the cycle provider past the cycles that ranking can be reused in.
+//
+// UPSTREAM-DIFF: library-only. Upstream keeps the cached ranking when it forgets pods from the
+// snapshot, so a pod group tried after another one was undone can reuse a ranking that lacks the
+// nodes the undone pods freed.
+func WithBatchCycleInvalidator(invalidator func()) AlgorithmOption {
+	return func(sched *Scheduler) {
+		sched.batchCycleInvalidator = invalidator
+	}
+}
+
 // NewScheduler creates a Scheduler operating on the given snapshot.
 //
 // UPSTREAM-DIFF: replaces both scheduler.New and scheduler.NewSchedulingAlgorithm (which New calls
-// to build the algorithm the Scheduler holds), taking currentCycle and nextStartNodeIndex directly
-// and constructing only the in-memory scheduling state without informers, event handlers, or a
-// scheduling queue. Like scheduler.NewSchedulingAlgorithm, it takes AlgorithmOptions and defaults
-// the percentage of nodes to score to DefaultPercentageOfNodesToScore.
+// to build the algorithm the Scheduler holds), taking nextStartNodeIndex directly and constructing
+// only the in-memory scheduling state without informers, event handlers, or a scheduling queue.
+// Like scheduler.NewSchedulingAlgorithm, it takes AlgorithmOptions and defaults the percentage of
+// nodes to score to DefaultPercentageOfNodesToScore.
 func NewScheduler(nodeInfoSnapshot *cache.Snapshot,
-	currentCycle int64,
 	nextStartNodeIndex int,
 	cache cache.Cache,
 	opts ...AlgorithmOption) *Scheduler {
 	sched := &Scheduler{
 		nodeInfoSnapshot:         nodeInfoSnapshot,
-		currentCycle:             currentCycle,
 		nextStartNodeIndex:       nextStartNodeIndex,
 		percentageOfNodesToScore: schedulerapi.DefaultPercentageOfNodesToScore,
 		cache:                    cache,
@@ -248,6 +294,50 @@ func NewScheduler(nodeInfoSnapshot *cache.Snapshot,
 		opt(sched)
 	}
 	return sched
+}
+
+// SetBatchingDisabled disables or re-enables opportunistic batching on the framework.
+//
+// UPSTREAM-DIFF: batching is disabled on the Scheduler rather than on framework.Framework, and
+// the cached batch state is kept rather than cleared, so callers must move to a new cycle before batching again.
+// Migration Plan (1.38): delete it, as upstream's RunPodGroupPostFilterPlugins turns batching off,
+// and have opportunisticBatchingEnabled check schedFramework.IsBatchingDisabled().
+func (sched *Scheduler) SetBatchingDisabled(disabled bool) {
+	sched.batchingDisabled = disabled
+}
+
+// opportunisticBatchingEnabled reports whether opportunistic batching can run. It needs the
+// feature gate, a cycle provider (batch state is keyed by scheduling cycle, so without a real
+// counter the batch cannot tell consecutive cycles apart), and batching not to be disabled on
+// the framework.
+//
+// UPSTREAM-DIFF: batching is disabled on the Scheduler rather than on the framework.
+func (sched *Scheduler) opportunisticBatchingEnabled() bool {
+	return sched.cycleProvider != nil && utilfeature.DefaultFeatureGate.Enabled(features.OpportunisticBatching) && !sched.batchingDisabled
+}
+
+// SignPod computes the scheduling signature for the given pod when OpportunisticBatching is enabled.
+// The signature is used to cache and reuse scheduling results for identical pods.
+//
+// UPSTREAM-DIFF: a Scheduler method rather than a PriorityQueue one, as the library has no queue:
+// it signs with the given framework instead of looking the profile up by pod.Spec.SchedulerName,
+// returns nil whenever opportunisticBatchingEnabled is false, and keeps each signature for the
+// Scheduler's lifetime, because ScheduleWorkload builds a new PendingPod for the same pod in every
+// pass and placement, while upstream keeps it in the pod's QueuedPodInfo.
+func (sched *Scheduler) SignPod(ctx context.Context, schedFwk framework.Framework, pod *v1.Pod) fwk.PodSignature {
+	if !sched.opportunisticBatchingEnabled() {
+		return nil
+	}
+	key := podSignatureKey{profile: schedFwk.ProfileName(), pod: pod}
+	if signature, ok := sched.podSignatures[key]; ok {
+		return signature
+	}
+	signature := schedFwk.SignPod(ctx, pod)
+	if sched.podSignatures == nil {
+		sched.podSignatures = make(map[podSignatureKey]fwk.PodSignature)
+	}
+	sched.podSignatures[key] = signature
+	return signature
 }
 
 // PendingPod is the pod being scheduled together with the state of its scheduling cycle.
@@ -501,6 +591,7 @@ func (sched *Scheduler) assumeAndReserve(
 // from the snapshot or from the scheduler cache. The function always forgets from the snapshot,
 // because it has no scheduler cache to bind through. Restoring the pod's nomination is dropped
 // as well, since there is no scheduling queue holding nominated pods.
+// It also invalidates the current batch cycle, so that opportunistic batching drops the rankings it cached before.
 func (sched *Scheduler) unreserveAndForget(
 	ctx context.Context,
 	state fwk.CycleState,
@@ -511,6 +602,9 @@ func (sched *Scheduler) unreserveAndForget(
 	logger := klog.FromContext(ctx)
 
 	schedFramework.RunReservePluginsUnreserve(ctx, state, assumedPodInfo.Pod, nodeName)
+	if sched.batchCycleInvalidator != nil {
+		sched.batchCycleInvalidator()
+	}
 	return sched.nodeInfoSnapshot.ForgetPod(logger, assumedPodInfo.Pod)
 }
 
@@ -549,9 +643,8 @@ func (sched *Scheduler) assume(logger klog.Logger, state fwk.CycleState, assumed
 // If it succeeds, it will return the name of the node.
 // If it fails, it will return a FitError with reasons.
 //
-// UPSTREAM-DIFF: the CycleState comes from podInfo instead of a separate argument, the extenders
-// come from the framework instead of sched.Extenders, and the current cycle is the currentCycle
-// field instead of Scheduler.CurrentCycle(). The body is otherwise unchanged.
+// UPSTREAM-DIFF: the CycleState comes from podInfo instead of a separate argument, and the extenders
+// come from the framework instead of sched.Extenders.
 func (sched *Scheduler) schedulePod(ctx context.Context, fwk framework.Framework, podInfo *PendingPod) (result ScheduleResult, err error) {
 	pod := podInfo.Pod
 	trace := utiltrace.New("Scheduling", utiltrace.Field{Key: "namespace", Value: pod.Namespace}, utiltrace.Field{Key: "name", Value: pod.Name})
@@ -581,8 +674,8 @@ func (sched *Scheduler) schedulePod(ctx context.Context, fwk framework.Framework
 	// upstream would pick the first node as well.
 	if len(feasibleNodes) == 1 || sched.firstFit {
 		node := feasibleNodes[0].Node().Name
-		if utilfeature.DefaultFeatureGate.Enabled(features.OpportunisticBatching) {
-			fwk.StoreScheduleResults(ctx, podInfo.PodSignature, nodeHint, node, nil, sched.currentCycle)
+		if sched.opportunisticBatchingEnabled() {
+			fwk.StoreScheduleResults(ctx, podInfo.PodSignature, nodeHint, node, nil, sched.cycleProvider())
 		}
 		return ScheduleResult{
 			SuggestedHost:  node,
@@ -600,8 +693,8 @@ func (sched *Scheduler) schedulePod(ctx context.Context, fwk framework.Framework
 	node := sortedPrioritizedNodes.Pop().Name
 	trace.Step("Prioritizing done")
 
-	if utilfeature.DefaultFeatureGate.Enabled(features.OpportunisticBatching) {
-		fwk.StoreScheduleResults(ctx, podInfo.PodSignature, nodeHint, node, sortedPrioritizedNodes, sched.currentCycle)
+	if sched.opportunisticBatchingEnabled() {
+		fwk.StoreScheduleResults(ctx, podInfo.PodSignature, nodeHint, node, sortedPrioritizedNodes, sched.cycleProvider())
 	}
 
 	return ScheduleResult{
@@ -781,13 +874,10 @@ func (sched *Scheduler) filterWithExtenders(ctx context.Context, schedFramework 
 // findNodesThatFitPod filters the nodes to find the ones that fit the pod based on the framework
 // filter plugins and filter extenders.
 //
-// UPSTREAM-DIFF: the CycleState comes from podInfo, opportunistic batching is gated by the feature
-// gate alone and keyed by the currentCycle field instead of a cycle provider, the nominated node is
-// read from pod.Status.NominatedNodeName rather than through schedFramework.NominatedNodeName (which
-// the pinned k8s.io/kubernetes lacks; with the DRAPreemption feature gate, it reads the nomination
-// from the PodNominator, so that lagging pod objects do not ignore or drop held DRA devices), and
-// the feasible nodes are returned as []fwk.NodeInfo instead of []framework.NodeWithRank (see
-// findNodesThatPassFilters).
+// UPSTREAM-DIFF: the CycleState comes from podInfo, the nominated node is read from pod.Status.NominatedNodeName
+// rather than through schedFramework.NominatedNodeName (which the pinned k8s.io/kubernetes lacks; with the DRAPreemption
+// feature gate, it reads the nomination from the PodNominator, so that lagging pod objects do not ignore or drop
+// held DRA devices), and the feasible nodes are returned as []fwk.NodeInfo instead of []framework.NodeWithRank (see findNodesThatPassFilters).
 func (sched *Scheduler) findNodesThatFitPod(ctx context.Context, schedFramework framework.Framework, podInfo *PendingPod) ([]fwk.NodeInfo, *framework.Diagnosis, string, error) {
 	state := podInfo.CycleState
 	pod := podInfo.Pod
@@ -801,10 +891,10 @@ func (sched *Scheduler) findNodesThatFitPod(ctx context.Context, schedFramework 
 	}
 
 	var nodeHint string
-	if utilfeature.DefaultFeatureGate.Enabled(features.OpportunisticBatching) {
+	if sched.opportunisticBatchingEnabled() {
 		// We get the node hint even if we have a nominated name for simplicity, but we could potentially avoid it
 		// in this scenario in the future.
-		nodeHint = schedFramework.GetNodeHint(ctx, pod, podInfo.PodSignature, state, sched.currentCycle)
+		nodeHint = schedFramework.GetNodeHint(ctx, pod, podInfo.PodSignature, state, sched.cycleProvider())
 	}
 
 	// "NominatedNodeName" can potentially be set in a previous scheduling cycle as a result of preemption.

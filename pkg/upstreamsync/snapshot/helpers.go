@@ -99,6 +99,8 @@ func createPodFromTemplate(template *v1.PodTemplateSpec, index int) *v1.Pod {
 // On success it returns the revert function undoing the changes the cycle made to the snapshot;
 // on a scheduling failure the returned function is nil and the reason is carried by the result's
 // Status. The pod is left untouched: it is up to the caller to reflect suggestedHost on it.
+// Whenever sched can batch, the pod is signed, so that opportunistic batching can hand its node
+// ranking to the next identical pod.
 func scheduleOnePod(ctx context.Context, profiles *upstreamsync.ProfileMap, sched *upstreamsync.Scheduler, pod *v1.Pod) (*upstreamsync.AlgorithmResult, func(), error) {
 	schedFramework, err := profiles.FrameworkForPod(pod)
 	if err != nil {
@@ -113,8 +115,9 @@ func scheduleOnePod(ctx context.Context, profiles *upstreamsync.ProfileMap, sche
 	}
 
 	pendingPod := &upstreamsync.PendingPod{
-		PodInfo:    podInfo,
-		CycleState: cycleState,
+		PodInfo:      podInfo,
+		PodSignature: sched.SignPod(ctx, schedFramework, pod),
+		CycleState:   cycleState,
 	}
 	algRes, revertFn := sched.SchedulePod(ctx, schedFramework, pendingPod)
 

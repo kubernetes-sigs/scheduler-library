@@ -786,7 +786,7 @@ func podGroupPotentiallyFeasible(ctx context.Context, schedFwk framework.Framewo
 // pod group fails to schedule.
 //
 // UPSTREAM-DIFF: takes *v1.Pod instead of *framework.QueuedPodInfo, constructs a PendingPod,
-// and delegates to [Scheduler.SchedulePod].
+// signs it with [Scheduler.SignPod] for opportunistic batching, and delegates to [Scheduler.SchedulePod].
 func (sched *Scheduler) podGroupPodSchedulingAlgorithm(
 	ctx context.Context,
 	schedFwk framework.Framework,
@@ -806,8 +806,9 @@ func (sched *Scheduler) podGroupPodSchedulingAlgorithm(
 	podCycleState.SetPlacementCycleState(placementCycleState)
 
 	pendingPod := &PendingPod{
-		PodInfo:    pInfo,
-		CycleState: podCycleState,
+		PodInfo:      pInfo,
+		PodSignature: sched.SignPod(ctx, schedFwk, pod),
+		CycleState:   podCycleState,
 	}
 
 	logger := klog.FromContext(ctx)
