@@ -85,7 +85,12 @@ type SchedulingResult struct {
 	Status *fwk.Status
 	// SelectedNodeName is the node the pod was scheduled on, empty if it was not scheduled.
 	SelectedNodeName string
-	// CycleState is the state of the scheduling cycle.
+	// CycleState holds the per-cycle plugin data recorded during scheduling, which is used
+	// to reserve or unreserve the pod. It is nil when [ClusterSnapshot.ScheduleWorkload]
+	// requires preemption of new victims, because those victims are still in the snapshot
+	// and reserving the pod requires removing them first, which invalidates the cycle state.
+	// When waiting only on [WorkloadPreemptionOptions.CommittedVictims], those victims have
+	// already been removed from the snapshot, so CycleState remains populated.
 	CycleState fwk.CycleState
 }
 
