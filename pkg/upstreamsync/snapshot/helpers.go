@@ -17,6 +17,8 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"maps"
+	"reflect"
 
 	"github.com/google/uuid"
 	v1 "k8s.io/api/core/v1"
@@ -36,7 +38,9 @@ func addPodToNode(ctx context.Context, schedulerSnapshot *upstreamsync.MutatingS
 	if err != nil {
 		return nil, fmt.Errorf("failed to create pod info: %w", err)
 	}
-	err = schedulerSnapshot.AddPod(logger, podInfo)
+	err = trackUsedPVCRefCounts(schedulerSnapshot, nodeName, func() error {
+		return schedulerSnapshot.AddPod(logger, podInfo)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to add pod to snapshot: %w", err)
 	}
@@ -57,7 +61,9 @@ func removePodFromNode(ctx context.Context, schedulerSnapshot *upstreamsync.Muta
 	if err != nil {
 		return nil, fmt.Errorf("failed to create pod info: %w", err)
 	}
-	err = schedulerSnapshot.RemovePod(logger, podInfo)
+	err = trackUsedPVCRefCounts(schedulerSnapshot, pod.Spec.NodeName, func() error {
+		return schedulerSnapshot.RemovePod(logger, podInfo)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to remove pod from snapshot: %w", err)
 	}
@@ -69,6 +75,52 @@ func removePodFromNode(ctx context.Context, schedulerSnapshot *upstreamsync.Muta
 	}
 
 	return revertFn, nil
+}
+
+// trackUsedPVCRefCounts runs mutate, which adds a pod to the given node or removes one from it, and
+// applies the change mutate made to the node's PVC reference counts to the snapshot-wide ones,
+// which VolumeRestrictions reads through StorageInfos().IsPVCUsedByPods. Left alone, they would
+// keep counting a pod that is no longer on the node, or miss one that is.
+//
+// The change is read off the node, before and after mutate, rather than off the pod: the node
+// removes the pod it holds, which need not be the very object the caller passed.
+//
+// UPSTREAM-DIFF: Snapshot.AddPod and Snapshot.RemovePod maintain usedPVCRefCounts, but refuse to
+// run outside a StartMutations session. Such a session cannot outlive the call the way the undo log
+// does, and cannot be stacked with the one the pod group preemption opens, so the unexported field
+// is updated here through reflection. kubernetes/kubernetes#140181 tracks exposing the operation;
+// once it is, call it instead and delete this function.
+func trackUsedPVCRefCounts(schedulerSnapshot *upstreamsync.MutatingSnapshot, nodeName string, mutate func() error) error {
+	nodeInfo, err := schedulerSnapshot.Get(nodeName)
+	if err != nil {
+		return err
+	}
+	before := maps.Clone(nodeInfo.GetPVCRefCounts())
+
+	if err := mutate(); err != nil {
+		return err
+	}
+
+	rv := reflect.ValueOf(schedulerSnapshot.Snapshot).Elem()
+	usedPVCRefCounts := writableField(rv, "usedPVCRefCounts").Interface().(map[string]int)
+	after := nodeInfo.GetPVCRefCounts()
+
+	// Update claims that existed before the mutation.
+	for key, beforeCount := range before {
+		usedPVCRefCounts[key] += after[key] - beforeCount
+		if usedPVCRefCounts[key] <= 0 {
+			delete(usedPVCRefCounts, key)
+		}
+	}
+
+	// Handle claims newly added to this node.
+	for key, afterCount := range after {
+		if _, existedBefore := before[key]; existedBefore {
+			continue
+		}
+		usedPVCRefCounts[key] += afterCount
+	}
+	return nil
 }
 
 // createPodFromTemplate creates a new v1.Pod based on the provided pod template spec and index.

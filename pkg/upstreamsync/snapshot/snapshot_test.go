@@ -1279,6 +1279,112 @@ func TestResetMutations_NodeGenerationRestored(t *testing.T) {
 	}
 }
 
+// PreemptPods keeps the snapshot-wide PVC reference counts in step with the pods on the nodes, and
+// so does every way of undoing it.
+//
+// IsPVCUsedByPods only tells whether a claim has a user, so the count behind it is checked by
+// removing the users in turn: the claim must stay in use for as long as one of them is left,
+// wherever it runs.
+func TestPreemptPodsKeepsPVCRefCountsInSync(t *testing.T) {
+	tests := []struct {
+		name string
+		// undo puts back the three pods, preempted in the order of the handles.
+		undo func(t *testing.T, ctx context.Context, cs *ClusterSnapshot, handles []*Unpreemption)
+		// inTransaction runs the preemptions and the checks within a transaction that is reverted.
+		inTransaction bool
+	}{
+		{
+			name: "Unpreempt",
+			undo: func(t *testing.T, ctx context.Context, cs *ClusterSnapshot, handles []*Unpreemption) {
+				for _, handle := range slices.Backward(handles) {
+					if _, err := cs.Unpreempt(handle); err != nil {
+						t.Fatalf("Unpreempt() error = %v", err)
+					}
+				}
+
+			},
+		},
+		{
+			name: "Unpreempt and ResetMutations",
+			undo: func(t *testing.T, ctx context.Context, cs *ClusterSnapshot, handles []*Unpreemption) {
+				// Putting a pod back is itself undone by ResetMutations, which preempts the pod
+				// again before undoing its preemption.
+				if _, err := cs.Unpreempt(handles[len(handles)-1]); err != nil {
+					t.Fatalf("Unpreempt() error = %v", err)
+				}
+				if err := cs.ResetMutations(); err != nil {
+					t.Fatalf("ResetMutations() error = %v", err)
+				}
+			},
+		},
+		{
+			name:          "reverted Transaction",
+			inTransaction: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			nodes := []*v1.Node{st.MakeNode().Name("node1").Obj(), st.MakeNode().Name("node2").Obj()}
+			user := func(name, node string) *v1.Pod {
+				return st.MakePod().Name(name).Namespace(metav1.NamespaceDefault).UID(name).Node(node).PVC("shared").Obj()
+			}
+			// Two of the users share a node, so that the node keeps a count of its own.
+			pod1, pod2, pod3 := user("pod1", "node1"), user("pod2", "node1"), user("pod3", "node2")
+
+			cs, snap, _ := setupSnapshotTest(ctx, t, nodes, []*v1.Pod{pod1, pod2, pod3})
+			preempt := func(pod *v1.Pod) *Unpreemption {
+				t.Helper()
+				handle, err := cs.PreemptPods(ctx, []*v1.Pod{pod})
+				if err != nil {
+					t.Fatalf("PreemptPods(%s) error = %v", pod.Name, err)
+				}
+				return handle
+			}
+			expectClaimUsed := func(step string, want bool) {
+				t.Helper()
+				if got := snap.StorageInfos().IsPVCUsedByPods("default/shared"); got != want {
+					t.Errorf("%s: IsPVCUsedByPods() = %v, want %v", step, got, want)
+				}
+			}
+			// preemptAll preempts the users one by one, the two sharing a node last.
+			preemptAll := func() []*Unpreemption {
+				t.Helper()
+				var handles []*Unpreemption
+				handles = append(handles, preempt(pod3))
+				expectClaimUsed("pod3 preempted", true)
+				handles = append(handles, preempt(pod1))
+				expectClaimUsed("pod1 and pod3 preempted", true)
+				handles = append(handles, preempt(pod2))
+				expectClaimUsed("all users preempted", false)
+				return handles
+			}
+
+			expectClaimUsed("initial", true)
+			if tc.inTransaction {
+				err := cs.Transaction(ctx, func() (TransactionResult, error) {
+					preemptAll()
+					return Revert, nil
+				})
+				if err != nil {
+					t.Fatalf("Transaction() error = %v", err)
+				}
+			} else {
+				tc.undo(t, ctx, cs, preemptAll())
+			}
+			expectClaimUsed("preemptions undone", true)
+
+			// Every user counts again: the claim outlasts any two of them once more.
+			preempt(pod1)
+			preempt(pod2)
+			expectClaimUsed("pod1 and pod2 preempted after the undo", true)
+			preempt(pod3)
+			expectClaimUsed("all users preempted after the undo", false)
+		})
+	}
+}
+
 func verifyPodGroupState(t *testing.T, snap *cache.Snapshot, namespace, name string, wantUnscheduled []string, wantScheduled map[string]string) {
 	t.Helper()
 	pgs, err := snap.PodGroupStates().Get(namespace, name)

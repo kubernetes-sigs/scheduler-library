@@ -385,6 +385,72 @@ func TestNewClusterSnapshot_Scheduling(t *testing.T) {
 	}
 }
 
+// A preempted pod must stop holding its ReadWriteOncePod claim, and hold it again once it is put back.
+func TestPreemptPodsReleasesReadWriteOncePodClaim(t *testing.T) {
+	ctx := t.Context()
+	cfg := minimalConfig()
+	volumeRestrictions := schedulerapi.PluginSet{Enabled: []schedulerapi.Plugin{{Name: "VolumeRestrictions"}}}
+	cfg.Profiles[0].Plugins.PreFilter = volumeRestrictions
+	cfg.Profiles[0].Plugins.Filter = volumeRestrictions
+
+	pvc := st.MakePersistentVolumeClaim().Name("claim1").Namespace("default").
+		AccessModes([]v1.PersistentVolumeAccessMode{v1.ReadWriteOncePod}).Obj()
+	sim, err := NewSchedulingSimulator(ctx, cfg, ReadonlyClient{client: fake.NewClientset(pvc)}, nil)
+	if err != nil {
+		t.Fatalf("NewSchedulingSimulator() error = %v", err)
+	}
+
+	nodes := []*v1.Node{st.MakeNode().Name("node1").Obj(), st.MakeNode().Name("node2").Obj()}
+	owner := st.MakePod().Name("owner").Namespace("default").UID("uid-owner").Node("node1").PVC("claim1").Obj()
+	waiting := st.MakePod().Name("waiting").Namespace("default").UID("uid-waiting").PVC("claim1").Obj()
+
+	snap, err := sim.NewClusterSnapshot(ctx, []*v1.Pod{owner}, nodes, nil, nil)
+	if err != nil {
+		t.Fatalf("NewClusterSnapshot() error = %v", err)
+	}
+	expectFeasible := func(step string, want []string) {
+		t.Helper()
+		placement, err := snap.MakePlacement([]string{"node1", "node2"})
+		if err != nil {
+			t.Fatalf("%s: MakePlacement() error = %v", step, err)
+		}
+		res, err := snap.CanSchedulePod(ctx, waiting, placement)
+		if err != nil {
+			t.Fatalf("%s: CanSchedulePod() error = %v", step, err)
+		}
+		slices.Sort(res.FeasibleNodeNames)
+		if !slices.Equal(res.FeasibleNodeNames, want) {
+			t.Errorf("%s: feasible nodes = %v, want %v", step, res.FeasibleNodeNames, want)
+		}
+	}
+	both := []string{"node1", "node2"}
+
+	expectFeasible("claim owned", nil)
+
+	handle, err := snap.PreemptPods(ctx, []*v1.Pod{owner})
+	if err != nil {
+		t.Fatalf("PreemptPods() error = %v", err)
+	}
+	expectFeasible("owner preempted", both)
+
+	if _, err := snap.Unpreempt(handle); err != nil {
+		t.Fatalf("Unpreempt() error = %v", err)
+	}
+	expectFeasible("owner unpreempted", nil)
+
+	err = snap.Transaction(ctx, func() (snapshot.TransactionResult, error) {
+		if _, err := snap.PreemptPods(ctx, []*v1.Pod{owner}); err != nil {
+			return snapshot.Revert, err
+		}
+		expectFeasible("owner preempted in transaction", both)
+		return snapshot.Revert, nil
+	})
+	if err != nil {
+		t.Fatalf("Transaction() error = %v", err)
+	}
+	expectFeasible("transaction reverted", nil)
+}
+
 func TestClusterState_Scheduling(t *testing.T) {
 	ctx := context.Background()
 	cfg := minimalConfig()
