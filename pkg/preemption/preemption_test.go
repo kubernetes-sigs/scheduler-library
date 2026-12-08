@@ -188,7 +188,7 @@ func TestEvaluateWorkloadPreemption(t *testing.T) {
 			wantVictims:      []preemption.PreemptionVictim{v2CPUa, v2CPUb},
 		},
 		{
-			name:             "reprieval spares unneeded lower-priority victim when second victim suffices",
+			name:             "reprieval spares unneeded victim more preferred for preemption when a victim less preferred for preemption suffices",
 			nodes:            []*v1.Node{makeNode("node1", "6")},
 			workloadCPU:      "4",
 			potentialVictims: []preemption.PreemptionVictim{v2CPUa, v4CPU},
@@ -197,7 +197,7 @@ func TestEvaluateWorkloadPreemption(t *testing.T) {
 			wantVictims:      []preemption.PreemptionVictim{v4CPU},
 		},
 		{
-			name: "exponential and binary search narrows prefix to 6 victims before reprieval, protecting higher-priority victims on node2",
+			name: "exponential and binary search narrows prefix to 6 victims before reprieval, protecting victims less preferred for preemption on node2",
 			nodes: []*v1.Node{
 				makeNode("node2", "6"),
 				makeNode("node1", "10"),
@@ -617,5 +617,75 @@ func TestEvaluateWorkloadPreemptionRepeated(t *testing.T) {
 		if !slices.Equal(gotVictims, call.wantVictims) {
 			t.Errorf("call %d: EvaluateWorkloadPreemption() victims = %v, want %v", i+1, gotVictims, call.wantVictims)
 		}
+	}
+}
+
+// TestEvaluateWorkloadPreemptionPreservesVictimInstances verifies that EvaluateWorkloadPreemption
+// passes the exact caller-provided PreemptionVictim instances to PreemptionFilter and returns
+// those same instances without wrapping or copying.
+//
+// Scenario: an 8-CPU node holds 3 pod-bearing victims (1, 4, 2 CPU) plus 1 zero-pod victim,
+// and a 4-CPU workload requires at least 2 preempted victims via PreemptionFilter.
+// Prefix search pulls all 4 victims, binary search narrows the prefix to 3 (unpreempting v2CPU),
+// and reprieval spares v1CPU while keeping vZeroPod and v4CPU.
+func TestEvaluateWorkloadPreemptionPreservesVictimInstances(t *testing.T) {
+	ctx := t.Context()
+
+	vZeroPod := &testVictim{name: "vZeroPod"}
+	v1CPU := makeVictimOnNode("v1CPU", "node1", "1")
+	v4CPU := makeVictimOnNode("v4CPU", "node1", "4")
+	v2CPU := makeVictimOnNode("v2CPU", "node1", "2")
+
+	profileMap, snap, err := ft.SetupSnapshotTestWithPodGroups(
+		ctx,
+		t,
+		[]*v1.Pod{v1CPU.pods[0].DeepCopy(), v4CPU.pods[0].DeepCopy(), v2CPU.pods[0].DeepCopy()},
+		[]*v1.Node{makeNode("node1", "8")},
+		[]*schedulingv1beta1.PodGroup{testutils.MakeGangPodGroup("gang-pg", "", 1)},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("SetupSnapshotTestWithPodGroups failed: %v", err)
+	}
+	podGroupInfo, err := snapshot.BuildGroupHierarchyForTest(snap, []*v1.Pod{testutils.MakePod("w-pod", "gang-pg", "4")})
+	if err != nil {
+		t.Fatalf("BuildGroupHierarchyForTest failed: %v", err)
+	}
+	schedFramework, err := profileMap.FrameworkForPodGroup(podGroupInfo)
+	if err != nil {
+		t.Fatalf("FrameworkForPodGroup failed: %v", err)
+	}
+	baseSchedFn := upstreamsync.NewScheduler(snap, 0, 0, nil).BuildPodGroupSchedulingFunc(schedFramework, podGroupInfo)
+
+	filter := ft.NewVictimIdentityFilter(t, []*testVictim{vZeroPod, v1CPU, v4CPU, v2CPU}, nil, 2)
+
+	_, gotVictims, gotStatus := preemption.EvaluateWorkloadPreemption(
+		ctx,
+		schedFramework,
+		framework.NewCycleState(),
+		podGroupInfo,
+		baseSchedFn,
+		preemption.WorkloadPreemptionOptions{
+			PotentialVictims: slices.Values([]preemption.PreemptionVictim{vZeroPod, v1CPU, v4CPU, v2CPU}),
+			PreemptionFilter: filter,
+		},
+	)
+	if !gotStatus.IsSuccess() {
+		t.Fatalf("EvaluateWorkloadPreemption() status = %v, want success", gotStatus)
+	}
+	wantSeen := sets.New(vZeroPod, v1CPU, v4CPU, v2CPU)
+	if !filter.Preempted.Equal(wantSeen) {
+		t.Errorf("filter.Preempted = %v, want exact instances %v", filter.Preempted.UnsortedList(), wantSeen.UnsortedList())
+	}
+	if !filter.Unpreempted.Equal(wantSeen) {
+		t.Errorf("filter.Unpreempted = %v, want exact instances %v", filter.Unpreempted.UnsortedList(), wantSeen.UnsortedList())
+	}
+	wantActive := sets.New(vZeroPod, v4CPU)
+	if !filter.Active.Equal(wantActive) {
+		t.Errorf("filter.Active = %v, want exact instances %v", filter.Active.UnsortedList(), wantActive.UnsortedList())
+	}
+	wantVictims := []preemption.PreemptionVictim{vZeroPod, v4CPU}
+	if !slices.Equal(gotVictims, wantVictims) {
+		t.Errorf("EvaluateWorkloadPreemption() victims = %v, want exact instances %v", gotVictims, wantVictims)
 	}
 }
