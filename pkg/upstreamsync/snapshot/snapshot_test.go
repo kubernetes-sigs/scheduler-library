@@ -3958,3 +3958,41 @@ func TestScheduleWorkload_UsesPodGroupPostFilterResult(t *testing.T) {
 		})
 	}
 }
+
+func TestSchedulePods_DoesNotSetPodGroupCycleState(t *testing.T) {
+	ctx := t.Context()
+
+	node1 := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "4",
+		v1.ResourceMemory: "8Gi",
+		v1.ResourcePods:   "10",
+	}).Obj()
+	node2 := st.MakeNode().Name("node2").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "4",
+		v1.ResourceMemory: "8Gi",
+		v1.ResourcePods:   "10",
+	}).Obj()
+
+	profileMap, snap, err := ft.SetupSnapshotTest(ctx, nil, []*v1.Node{node1, node2})
+	if err != nil {
+		t.Fatalf("SetupSnapshotTest failed: %v", err)
+	}
+
+	cs := New(snap, profileMap, 0)
+	placement, err := cs.MakePlacement([]string{"node1", "node2"})
+	if err != nil {
+		t.Fatalf("MakePlacement failed: %v", err)
+	}
+
+	pod := testutils.MakePod("single-pod", "", "1")
+	results, err := cs.SchedulePods(ctx, []*v1.Pod{pod}, placement, SchedulePodsOptions{})
+	if err != nil {
+		t.Fatalf("SchedulePods failed: %v", err)
+	}
+	if len(results) != 1 || !results[0].Status.IsSuccess() {
+		t.Fatalf("SchedulePods results = %+v, want 1 successful result", results)
+	}
+	if results[0].CycleState.IsPodGroupSchedulingCycle() {
+		t.Errorf("SchedulePods set PodGroupCycleState on single-pod CycleState; want IsPodGroupSchedulingCycle() == false")
+	}
+}
