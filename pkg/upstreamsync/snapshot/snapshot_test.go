@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1563,8 +1562,8 @@ func TestScheduleWorkload(t *testing.T) {
 			}
 			cs := New(snap, profileMap, 0)
 			for _, pod := range tt.unscheduledPods {
-				if err := cs.addPodGroupMember(pod.DeepCopy()); err != nil {
-					t.Fatalf("addPodGroupMember(%s) failed: %v", pod.Name, err)
+				if err := snap.AddPodGroupMember(pod.DeepCopy()); err != nil {
+					t.Fatalf("AddPodGroupMember(%s) failed: %v", pod.Name, err)
 				}
 			}
 
@@ -1726,6 +1725,7 @@ func TestSnapshot_ActionSequences_ScheduleWorkload(t *testing.T) {
 			steps: []stepFn{
 				func(t *testing.T, sc *stepContext) {
 					pg3 := testutils.MakeGangPodGroup("gang-pg3", "", 1)
+					allPGs := []*schedulingv1beta1.PodGroup{pg1, pg2, pg3}
 					pod5 := testutils.MakePod("pod5", "gang-pg3", "1")
 					sc.pods["pod5"] = pod5
 
@@ -1735,23 +1735,23 @@ func TestSnapshot_ActionSequences_ScheduleWorkload(t *testing.T) {
 							if err := sc.cs.RemovePodGroup(ctx, pg1); err != nil {
 								t.Fatalf("RemovePodGroup failed: %v", err)
 							}
-							verifySnapshotPodGroups(t, sc.snap, []*schedulingv1beta1.PodGroup{pg2}, nil)
+							verifySnapshotPodGroups(t, sc.snap, allPGs, nil, []*schedulingv1beta1.PodGroup{pg2}, nil)
 						},
 						scheduleWorkload([]string{"pod1", "pod2"}, NewScheduleWorkloadOptions(false), false),
 					)(t, sc)
-					verifySnapshotPodGroups(t, sc.snap, []*schedulingv1beta1.PodGroup{pg1, pg2}, nil)
+					verifySnapshotPodGroups(t, sc.snap, allPGs, nil, []*schedulingv1beta1.PodGroup{pg1, pg2}, nil)
 
 					// Adding pg3 allows scheduling pod5, and ResetMutations reverts both pod5 and pg3.
 					if err := sc.cs.AddPodGroup(ctx, pg3); err != nil {
 						t.Fatalf("AddPodGroup failed: %v", err)
 					}
-					verifySnapshotPodGroups(t, sc.snap, []*schedulingv1beta1.PodGroup{pg1, pg2, pg3}, nil)
+					verifySnapshotPodGroups(t, sc.snap, allPGs, nil, []*schedulingv1beta1.PodGroup{pg1, pg2, pg3}, nil)
 					scheduleWorkload([]string{"pod5"}, NewScheduleWorkloadOptions(false), true)(t, sc)
 					verifySnapshot(map[string]sets.Set[string]{"node1": sets.New("pod5")})(t, sc)
 
 					resetMutations()(t, sc)
 					verifySnapshot(map[string]sets.Set[string]{"node1": sets.New[string]()})(t, sc)
-					verifySnapshotPodGroups(t, sc.snap, []*schedulingv1beta1.PodGroup{pg1, pg2}, nil)
+					verifySnapshotPodGroups(t, sc.snap, allPGs, nil, []*schedulingv1beta1.PodGroup{pg1, pg2}, nil)
 				},
 			},
 		},
@@ -1790,33 +1790,32 @@ func TestSnapshot_ActionSequences_ScheduleWorkload(t *testing.T) {
 	}
 }
 
-// UPSTREAM-DIFF: Upstream kubernetes PR #142177 (https://github.com/kubernetes/kubernetes/pull/142177)
-// provides TestSnapshot_AddGenericPodGroup and TestSnapshot_RemoveGenericPodGroup in k8s.io/kubernetes.
-//
-// Test Migration Plan:
-// When go.mod updates k8s.io/kubernetes to include PR #142177:
-// 1. Delete verifySnapshotPodGroups below. Upstream tests already verify the internal map state of cache.Snapshot.
-// 2. Simplify TestSnapshot_AddPodGroups and TestSnapshot_RemovePodGroups. Upstream tests already cover tree permutations.
-// 3. Keep tests focused on ClusterSnapshot responsibilities: transaction rollback (undoLog) and preemption version bumps.
-
-// verifySnapshotPodGroups verifies the internal pod group and composite pod group state of cache.Snapshot.
-// It uses reflection to inspect unexported snapshot maps until upstream cache.Snapshot exposes inspection methods.
+// verifySnapshotPodGroups verifies the pod group and composite pod group state of cache.Snapshot
+// across the candidate groups in knownPodGroups/knownCompositePodGroups (plus want*).
 func verifySnapshotPodGroups(
 	t *testing.T,
 	snap *cache.Snapshot,
+	knownPodGroups []*schedulingv1beta1.PodGroup,
+	knownCompositePodGroups []*schedulingv1beta1.CompositePodGroup,
 	wantPodGroups []*schedulingv1beta1.PodGroup,
 	wantCompositePodGroups []*schedulingv1beta1.CompositePodGroup,
 ) {
 	t.Helper()
 
-	rv := reflect.ValueOf(snap).Elem()
-	podGroupStates := writableField(rv, "podGroupStates")
-	compositePodGroupStates := writableField(rv, "compositePodGroupStates")
+	candidatePGs := make(map[fwk.EntityKey]types.NamespacedName, len(knownPodGroups)+len(wantPodGroups))
+	for _, pg := range knownPodGroups {
+		candidatePGs[fwk.PodGroupKey(pg.Namespace, pg.Name)] = types.NamespacedName{Namespace: pg.Namespace, Name: pg.Name}
+	}
+	candidateCPGs := make(map[fwk.EntityKey]types.NamespacedName, len(knownCompositePodGroups)+len(wantCompositePodGroups))
+	for _, cpg := range knownCompositePodGroups {
+		candidateCPGs[fwk.CompositePodGroupKey(cpg.Namespace, cpg.Name)] = types.NamespacedName{Namespace: cpg.Namespace, Name: cpg.Name}
+	}
 
 	wantPGMap := make(map[fwk.EntityKey]*schedulingv1beta1.PodGroup, len(wantPodGroups))
 	wantChildren := make(map[fwk.EntityKey]sets.Set[fwk.EntityKey])
 	for _, pg := range wantPodGroups {
 		key := fwk.PodGroupKey(pg.Namespace, pg.Name)
+		candidatePGs[key] = types.NamespacedName{Namespace: pg.Namespace, Name: pg.Name}
 		wantPGMap[key] = pg
 		gotPG, err := snap.PodGroups().Get(pg.Namespace, pg.Name)
 		if err != nil {
@@ -1826,32 +1825,25 @@ func verifySnapshotPodGroups(
 		}
 		if pg.Spec.ParentCompositePodGroupName != nil && *pg.Spec.ParentCompositePodGroupName != "" {
 			parentKey := fwk.CompositePodGroupKey(pg.Namespace, *pg.Spec.ParentCompositePodGroupName)
+			candidateCPGs[parentKey] = types.NamespacedName{Namespace: pg.Namespace, Name: *pg.Spec.ParentCompositePodGroupName}
 			if wantChildren[parentKey] == nil {
 				wantChildren[parentKey] = sets.New[fwk.EntityKey]()
 			}
 			wantChildren[parentKey].Insert(key)
 		}
 	}
-
-	gotPGMap := make(map[fwk.EntityKey]*schedulingv1beta1.PodGroup)
-	pgIter := podGroupStates.MapRange()
-	for pgIter.Next() {
-		key := pgIter.Key().Interface().(fwk.EntityKey)
-		pgs := pgIter.Value()
-		if podGroupEmpty(pgs) {
-			t.Errorf("empty podGroupStateSnapshot left in snapshot for key %s", key)
+	for key, nn := range candidatePGs {
+		if _, ok := wantPGMap[key]; !ok {
+			if _, err := snap.PodGroups().Get(nn.Namespace, nn.Name); err == nil {
+				t.Errorf("snap.PodGroups().Get(%s, %s) succeeded, want not found error", nn.Namespace, nn.Name)
+			}
 		}
-		if pgField := writableField(pgs.Elem(), "podGroup"); !pgField.IsNil() {
-			gotPGMap[key] = pgField.Interface().(*schedulingv1beta1.PodGroup)
-		}
-	}
-	if diff := cmp.Diff(wantPGMap, gotPGMap, cmpopts.EquateEmpty()); diff != "" {
-		t.Errorf("snapshot podGroups mismatch (-want +got):\n%s", diff)
 	}
 
 	wantCPGMap := make(map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup, len(wantCompositePodGroups))
 	for _, cpg := range wantCompositePodGroups {
 		key := fwk.CompositePodGroupKey(cpg.Namespace, cpg.Name)
+		candidateCPGs[key] = types.NamespacedName{Namespace: cpg.Namespace, Name: cpg.Name}
 		wantCPGMap[key] = cpg
 		if wantChildren[key] == nil {
 			wantChildren[key] = sets.New[fwk.EntityKey]()
@@ -1864,6 +1856,7 @@ func verifySnapshotPodGroups(
 		}
 		if cpg.Spec.ParentCompositePodGroupName != nil && *cpg.Spec.ParentCompositePodGroupName != "" {
 			parentKey := fwk.CompositePodGroupKey(cpg.Namespace, *cpg.Spec.ParentCompositePodGroupName)
+			candidateCPGs[parentKey] = types.NamespacedName{Namespace: cpg.Namespace, Name: *cpg.Spec.ParentCompositePodGroupName}
 			if wantChildren[parentKey] == nil {
 				wantChildren[parentKey] = sets.New[fwk.EntityKey]()
 			}
@@ -1871,27 +1864,24 @@ func verifySnapshotPodGroups(
 		}
 	}
 
-	gotCPGMap := make(map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup)
 	gotChildren := make(map[fwk.EntityKey]sets.Set[fwk.EntityKey])
-	cpgIter := compositePodGroupStates.MapRange()
-	for cpgIter.Next() {
-		key := cpgIter.Key().Interface().(fwk.EntityKey)
-		cpgs := cpgIter.Value()
-		if compositePodGroupEmpty(cpgs) {
-			t.Errorf("empty compositePodGroupStateSnapshot left in snapshot for key %s", key)
+	for key, nn := range candidateCPGs {
+		_, wantCPG := wantCPGMap[key]
+		if !wantCPG {
+			if _, err := snap.CompositePodGroups().Get(nn.Namespace, nn.Name); err == nil {
+				t.Errorf("snap.CompositePodGroups().Get(%s, %s) succeeded, want not found error", nn.Namespace, nn.Name)
+			}
 		}
-		if cpgField := writableField(cpgs.Elem(), "compositePodGroup"); !cpgField.IsNil() {
-			gotCPGMap[key] = cpgField.Interface().(*schedulingv1beta1.CompositePodGroup)
+		if wantCPG || len(wantChildren[key]) > 0 {
+			state, err := snap.CompositePodGroupStates().Get(nn.Namespace, nn.Name)
+			if err != nil {
+				t.Errorf("snap.CompositePodGroupStates().Get(%s, %s) unexpected error: %v", nn.Namespace, nn.Name, err)
+			} else {
+				gotChildren[key] = sets.New(state.GetChildren()...)
+			}
+		} else if _, err := snap.CompositePodGroupStates().Get(nn.Namespace, nn.Name); err == nil {
+			t.Errorf("snap.CompositePodGroupStates().Get(%s, %s) succeeded, want not found error", nn.Namespace, nn.Name)
 		}
-		state, err := snap.CompositePodGroupStates().Get(key.Namespace, key.Name)
-		if err != nil {
-			t.Errorf("snap.CompositePodGroupStates().Get(%s, %s) unexpected error: %v", key.Namespace, key.Name, err)
-		} else {
-			gotChildren[key] = sets.New(state.GetChildren()...)
-		}
-	}
-	if diff := cmp.Diff(wantCPGMap, gotCPGMap, cmpopts.EquateEmpty()); diff != "" {
-		t.Errorf("snapshot compositePodGroups mismatch (-want +got):\n%s", diff)
 	}
 	if diff := cmp.Diff(wantChildren, gotChildren, cmpopts.EquateEmpty()); diff != "" {
 		t.Errorf("snapshot compositePodGroup children mismatch (-want +got):\n%s", diff)
@@ -1899,8 +1889,6 @@ func verifySnapshotPodGroups(
 }
 
 // TestSnapshot_AddPodGroups tests adding PodGroups and CompositePodGroups to ClusterSnapshot.
-// When k8s.io/kubernetes includes PR #142177, this test will verify the calls delegated
-// to cache.Snapshot.AddGenericPodGroup.
 func TestSnapshot_AddPodGroups(t *testing.T) {
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.TopologyAwareWorkloadScheduling: true,
@@ -2000,6 +1988,8 @@ func TestSnapshot_AddPodGroups(t *testing.T) {
 		},
 	}
 
+	allPGs := []*schedulingv1beta1.PodGroup{pg1, pg2, leafPG1, leafPG2}
+	allCPGs := []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1, cpg2}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			snap := cache.NewTestSnapshotWithPodGroups(tc.initPods, nil, tc.initPodGroups, tc.initCompositePodGroups)
@@ -2022,7 +2012,7 @@ func TestSnapshot_AddPodGroups(t *testing.T) {
 				t.Fatalf("Add operations error = %v, wantErr %v", err, tc.wantErr)
 			}
 
-			verifySnapshotPodGroups(t, snap, tc.wantPodGroups, tc.wantCompositePodGroups)
+			verifySnapshotPodGroups(t, snap, allPGs, allCPGs, tc.wantPodGroups, tc.wantCompositePodGroups)
 
 			if len(tc.initPods) > 0 {
 				pgState, err := snap.PodGroupStates().Get(podInPG1.Namespace, "pg1")
@@ -2038,8 +2028,6 @@ func TestSnapshot_AddPodGroups(t *testing.T) {
 }
 
 // TestSnapshot_RemovePodGroups tests removing PodGroups and CompositePodGroups from ClusterSnapshot.
-// When k8s.io/kubernetes includes PR #142177, this test will verify the calls delegated
-// to cache.Snapshot.RemoveGenericPodGroup.
 func TestSnapshot_RemovePodGroups(t *testing.T) {
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.TopologyAwareWorkloadScheduling: true,
@@ -2173,6 +2161,8 @@ func TestSnapshot_RemovePodGroups(t *testing.T) {
 		},
 	}
 
+	allPGs := []*schedulingv1beta1.PodGroup{pg1, pg2, leafPG1, leafPG2}
+	allCPGs := []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1, cpg2}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			snap := cache.NewTestSnapshotWithPodGroups(tc.initPods, nil, tc.initPodGroups, tc.initCompositePodGroups)
@@ -2195,7 +2185,7 @@ func TestSnapshot_RemovePodGroups(t *testing.T) {
 				t.Fatalf("Remove operations error = %v, wantErr %v", err, tc.wantErr)
 			}
 
-			verifySnapshotPodGroups(t, snap, tc.wantPodGroups, tc.wantCompositePodGroups)
+			verifySnapshotPodGroups(t, snap, allPGs, allCPGs, tc.wantPodGroups, tc.wantCompositePodGroups)
 
 			if len(tc.initPods) > 0 {
 				pgState, err := snap.PodGroupStates().Get(podInPG1.Namespace, "pg1")
@@ -2208,6 +2198,44 @@ func TestSnapshot_RemovePodGroups(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSnapshot_PodGroupFeatureGatesDisabled(t *testing.T) {
+	pg := testutils.MakeBasicPodGroup("pg1", "")
+	cpg := testutils.MakeBasicCompositePodGroup("cpg1", "")
+
+	t.Run("GenericWorkload disabled rejects AddPodGroup and RemovePodGroup", func(t *testing.T) {
+		featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+			features.GenericWorkload: false,
+		})
+		cs := New(cache.NewEmptySnapshot(), nil, 0)
+		if err := cs.AddPodGroup(t.Context(), pg); err == nil || !strings.Contains(err.Error(), "generic workload feature gate is disabled") {
+			t.Errorf("AddPodGroup() err = %v, want generic workload disabled error", err)
+		}
+		if err := cs.RemovePodGroup(t.Context(), pg); err == nil || !strings.Contains(err.Error(), "generic workload feature gate is disabled") {
+			t.Errorf("RemovePodGroup() err = %v, want generic workload disabled error", err)
+		}
+		if cs.stateVersionForPreemption != 0 {
+			t.Errorf("stateVersionForPreemption = %d, want 0", cs.stateVersionForPreemption)
+		}
+	})
+
+	t.Run("CompositePodGroup disabled rejects AddCompositePodGroup and RemoveCompositePodGroup", func(t *testing.T) {
+		featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+			features.GenericWorkload:   true,
+			features.CompositePodGroup: false,
+		})
+		cs := New(cache.NewEmptySnapshot(), nil, 0)
+		if err := cs.AddCompositePodGroup(t.Context(), cpg); err == nil || !strings.Contains(err.Error(), "composite pod group feature gate is disabled") {
+			t.Errorf("AddCompositePodGroup() err = %v, want composite pod group disabled error", err)
+		}
+		if err := cs.RemoveCompositePodGroup(t.Context(), cpg); err == nil || !strings.Contains(err.Error(), "composite pod group feature gate is disabled") {
+			t.Errorf("RemoveCompositePodGroup() err = %v, want composite pod group disabled error", err)
+		}
+		if cs.stateVersionForPreemption != 0 {
+			t.Errorf("stateVersionForPreemption = %d, want 0", cs.stateVersionForPreemption)
+		}
+	})
 }
 
 type testVictim struct {
