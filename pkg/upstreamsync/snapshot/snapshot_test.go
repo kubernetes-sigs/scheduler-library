@@ -40,6 +40,7 @@ import (
 	schedulerapi "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/defaultbinder"
+	plfeature "k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/noderesources"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/queuesort"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
@@ -1336,6 +1337,8 @@ func TestScheduleWorkload(t *testing.T) {
 
 	leafPod1 := testutils.MakePod("lp1", "leaf-1", "2")
 	leafPod2 := testutils.MakePod("lp2", "leaf-2", "2")
+	leafPod3a := testutils.MakePod("lp3a", "leaf-3", "2")
+	leafPod3b := testutils.MakePod("lp3b", "leaf-3", "2")
 	heavyLeafPod1 := testutils.MakePod("hlp1", "leaf-1", "3")
 	heavyLeafPod2 := testutils.MakePod("hlp2", "leaf-2", "3")
 	heavyLeafPod3 := testutils.MakePod("hlp3", "leaf-3", "3")
@@ -1399,6 +1402,21 @@ func TestScheduleWorkload(t *testing.T) {
 				{Pod: leafPod2, SelectedNodeName: "node1", Status: fwk.NewStatus(fwk.Success)},
 			},
 			expectSnapshotState: map[string]sets.Set[string]{"node1": sets.New("lp1", "lp2")},
+		},
+		{
+			// leaf-1 and leaf-2 (3 CPU each) satisfy root-cpg's minGroupCount of 2; leaf-3 (minCount 2)
+			// fits only its first 2-CPU pod in the remaining 2 CPU, so leaf-3 must be excluded and rolled back.
+			name:               "Success - schedule composite pod group with minGroupCount subset fit",
+			nodes:              []*v1.Node{node8CPU},
+			podGroups:          []*schedulingv1beta1.PodGroup{leafPG1, leafPG2, testutils.MakeGangPodGroup(leafPG3.Name, rootCPG.Name, 2)},
+			compositePodGroups: []*schedulingv1beta1.CompositePodGroup{rootCPG},
+			pods:               []*v1.Pod{heavyLeafPod1, heavyLeafPod2, leafPod3a, leafPod3b},
+			opts:               NewScheduleWorkloadOptions(false),
+			expectResults: []SchedulingResult{
+				{Pod: heavyLeafPod1, SelectedNodeName: "node1", Status: fwk.NewStatus(fwk.Success)},
+				{Pod: heavyLeafPod2, SelectedNodeName: "node1", Status: fwk.NewStatus(fwk.Success)},
+			},
+			expectSnapshotState: map[string]sets.Set[string]{"node1": sets.New("hlp1", "hlp2")},
 		},
 		{
 			name:               "DryRun - returns results without persisting to snapshot",
@@ -3957,4 +3975,369 @@ func TestScheduleWorkload_UsesPodGroupPostFilterResult(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSchedulePods_DoesNotSetPodGroupCycleState(t *testing.T) {
+	ctx := t.Context()
+
+	node1 := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "4",
+		v1.ResourceMemory: "8Gi",
+		v1.ResourcePods:   "10",
+	}).Obj()
+	node2 := st.MakeNode().Name("node2").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "4",
+		v1.ResourceMemory: "8Gi",
+		v1.ResourcePods:   "10",
+	}).Obj()
+
+	profileMap, snap, err := ft.SetupSnapshotTest(ctx, nil, []*v1.Node{node1, node2})
+	if err != nil {
+		t.Fatalf("SetupSnapshotTest failed: %v", err)
+	}
+
+	cs := New(snap, profileMap, 0)
+	placement, err := cs.MakePlacement([]string{"node1", "node2"})
+	if err != nil {
+		t.Fatalf("MakePlacement failed: %v", err)
+	}
+
+	pod := testutils.MakePod("single-pod", "", "1")
+	results, err := cs.SchedulePods(ctx, []*v1.Pod{pod}, placement, SchedulePodsOptions{})
+	if err != nil {
+		t.Fatalf("SchedulePods failed: %v", err)
+	}
+	if len(results) != 1 || !results[0].Status.IsSuccess() {
+		t.Fatalf("SchedulePods results = %+v, want 1 successful result", results)
+	}
+	if results[0].CycleState.IsPodGroupSchedulingCycle() {
+		t.Errorf("SchedulePods set PodGroupCycleState on single-pod CycleState; want IsPodGroupSchedulingCycle() == false")
+	}
+}
+
+const fakeReservePluginName = "FakeReserve"
+
+type fakeReservePlugin struct {
+	reserved                 sets.Set[string]
+	reserveCalls             map[string]int
+	unreserveCalls           map[string]int
+	reserveInPodGroupCycle   map[string][]bool
+	reserveHasPlacementState map[string][]bool
+	failOn                   func(pod *v1.Pod, call int) *fwk.Status
+}
+
+var _ fwk.ReservePlugin = &fakeReservePlugin{}
+
+func newFakeReservePlugin() *fakeReservePlugin {
+	return &fakeReservePlugin{
+		reserved:                 sets.New[string](),
+		reserveCalls:             make(map[string]int),
+		unreserveCalls:           make(map[string]int),
+		reserveInPodGroupCycle:   make(map[string][]bool),
+		reserveHasPlacementState: make(map[string][]bool),
+	}
+}
+
+func (p *fakeReservePlugin) Name() string { return fakeReservePluginName }
+
+func (p *fakeReservePlugin) Reserve(_ context.Context, state fwk.CycleState, pod *v1.Pod, _ string) *fwk.Status {
+	p.reserveCalls[pod.Name]++
+	call := p.reserveCalls[pod.Name]
+	p.reserveInPodGroupCycle[pod.Name] = append(p.reserveInPodGroupCycle[pod.Name], state.IsPodGroupSchedulingCycle())
+	p.reserveHasPlacementState[pod.Name] = append(p.reserveHasPlacementState[pod.Name], state.GetPlacementCycleState() != nil)
+	if p.failOn != nil {
+		if status := p.failOn(pod, call); !status.IsSuccess() {
+			return status
+		}
+	}
+	p.reserved.Insert(pod.Name)
+	return nil
+}
+
+func (p *fakeReservePlugin) Unreserve(_ context.Context, _ fwk.CycleState, pod *v1.Pod, _ string) {
+	p.unreserveCalls[pod.Name]++
+	p.reserved.Delete(pod.Name)
+}
+
+func (p *fakeReservePlugin) registry() frameworkruntime.Registry {
+	return frameworkruntime.Registry{
+		fakeReservePluginName: func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) {
+			return p, nil
+		},
+	}
+}
+
+func TestScheduleWorkload_ReservePlugin(t *testing.T) {
+	setup := func(t *testing.T, nodeCPU string, existingPods []*v1.Pod, plugin *fakeReservePlugin) (*ClusterSnapshot, *cache.Snapshot, *schedulingv1beta1.PodGroup) {
+		t.Helper()
+		node := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+			v1.ResourceCPU:    nodeCPU,
+			v1.ResourceMemory: "8Gi",
+			v1.ResourcePods:   "10",
+		}).Obj()
+		pg := testutils.MakeGangPodGroup("gang-pg", "", 2)
+		profiles, snap, err := ft.SetupSnapshotTestWithPodGroups(
+			t.Context(),
+			t,
+			existingPods,
+			[]*v1.Node{node},
+			[]*schedulingv1beta1.PodGroup{pg},
+			nil,
+			ft.WithOutOfTreeRegistry(plugin.registry()),
+			ft.WithProfileModifier(func(prof *schedulerapi.KubeSchedulerProfile) {
+				prof.Plugins.Reserve.Enabled = append(prof.Plugins.Reserve.Enabled, schedulerapi.Plugin{Name: fakeReservePluginName})
+			}),
+		)
+		if err != nil {
+			t.Fatalf("SetupSnapshotTestWithPodGroups failed: %v", err)
+		}
+		return New(snap, profiles, 0), snap, pg
+	}
+
+	assertCycleStateCleared := func(t *testing.T, results []SchedulingResult) {
+		t.Helper()
+		for _, r := range results {
+			if r.CycleState == nil {
+				t.Errorf("pod %s has nil CycleState", r.Pod.Name)
+				continue
+			}
+			if r.CycleState.IsPodGroupSchedulingCycle() {
+				t.Errorf("pod %s IsPodGroupSchedulingCycle() = true, want false", r.Pod.Name)
+			}
+			if r.CycleState.GetPodGroupCycleState() != nil {
+				t.Errorf("pod %s GetPodGroupCycleState() is non-nil, want nil", r.Pod.Name)
+			}
+			if r.CycleState.GetPlacementCycleState() != nil {
+				t.Errorf("pod %s GetPlacementCycleState() is non-nil, want nil", r.Pod.Name)
+			}
+		}
+	}
+
+	assertUndoLogCleared := func(t *testing.T, cs *ClusterSnapshot) {
+		t.Helper()
+		if cs.undoLog.stateVersion != 0 || len(cs.undoLog.undoOperations) != 0 {
+			t.Errorf("undoLog stateVersion=%d len=%d, want 0 and 0", cs.undoLog.stateVersion, len(cs.undoLog.undoOperations))
+		}
+		backing := cs.undoLog.undoOperations[:cap(cs.undoLog.undoOperations)]
+		for i, op := range backing {
+			if op != nil {
+				t.Errorf("undoLog.undoOperations backing slot %d was not cleared on pop", i)
+			}
+		}
+	}
+
+	t.Run("DryRun false retains reservations and ResetMutations unreserves", func(t *testing.T) {
+		plugin := newFakeReservePlugin()
+		cs, snap, pg := setup(t, "4", nil, plugin)
+		pod1 := testutils.MakePod("pod1", pg.Name, "2")
+		pod2 := testutils.MakePod("pod2", pg.Name, "2")
+
+		result := cs.ScheduleWorkload(t.Context(), []*v1.Pod{pod1, pod2}, NewScheduleWorkloadOptions(false))
+		if !result.Status.IsSuccess() {
+			t.Fatalf("ScheduleWorkload() status code = %v, want Success (msg=%q)", result.Status.Code(), result.Status.Message())
+		}
+		if len(result.PodResults) != 2 {
+			t.Fatalf("len(PodResults) = %d, want 2", len(result.PodResults))
+		}
+		assertCycleStateCleared(t, result.PodResults)
+
+		// Each pod is reserved once inside RunRootSchedulingAlgorithm (with group/placement state)
+		// and once during re-assumption (after both cycle state pointers are cleared).
+		wantFlags := []bool{true, false}
+		for _, name := range []string{"pod1", "pod2"} {
+			if diff := cmp.Diff(wantFlags, plugin.reserveInPodGroupCycle[name]); diff != "" {
+				t.Errorf("pod %s Reserve IsPodGroupSchedulingCycle mismatch (-want +got):\n%s", name, diff)
+			}
+			if diff := cmp.Diff(wantFlags, plugin.reserveHasPlacementState[name]); diff != "" {
+				t.Errorf("pod %s Reserve has PlacementCycleState mismatch (-want +got):\n%s", name, diff)
+			}
+		}
+		if diff := cmp.Diff(sets.New("pod1", "pod2"), plugin.reserved); diff != "" {
+			t.Errorf("reserved pods mismatch after ScheduleWorkload (-want +got):\n%s", diff)
+		}
+
+		if err := cs.ResetMutations(); err != nil {
+			t.Fatalf("ResetMutations() failed: %v", err)
+		}
+		if plugin.reserved.Len() != 0 {
+			t.Errorf("reserved pods after ResetMutations() = %v, want empty", sets.List(plugin.reserved))
+		}
+		if diff := cmp.Diff(map[string]int{"pod1": 2, "pod2": 2}, plugin.unreserveCalls); diff != "" {
+			t.Errorf("unreserveCalls mismatch after ResetMutations (-want +got):\n%s", diff)
+		}
+		ft.VerifySnapshot(t, snap, map[string]sets.Set[string]{"node1": nil})
+		verifyPodGroupState(t, snap, pg.Namespace, pg.Name, nil, nil)
+		assertUndoLogCleared(t, cs)
+	})
+
+	t.Run("DryRun true skips re-assumption and leaves no reservations", func(t *testing.T) {
+		plugin := newFakeReservePlugin()
+		cs, snap, pg := setup(t, "4", nil, plugin)
+		pod1 := testutils.MakePod("pod1", pg.Name, "2")
+		pod2 := testutils.MakePod("pod2", pg.Name, "2")
+
+		result := cs.ScheduleWorkload(t.Context(), []*v1.Pod{pod1, pod2}, NewScheduleWorkloadOptions(true))
+		if !result.Status.IsSuccess() {
+			t.Fatalf("ScheduleWorkload() status code = %v, want Success (msg=%q)", result.Status.Code(), result.Status.Message())
+		}
+		if len(result.PodResults) != 2 {
+			t.Fatalf("len(PodResults) = %d, want 2", len(result.PodResults))
+		}
+		assertCycleStateCleared(t, result.PodResults)
+
+		if diff := cmp.Diff(map[string]int{"pod1": 1, "pod2": 1}, plugin.reserveCalls); diff != "" {
+			t.Errorf("reserveCalls mismatch (-want +got):\n%s", diff)
+		}
+		if plugin.reserved.Len() != 0 {
+			t.Errorf("reserved pods after DryRun = %v, want empty", sets.List(plugin.reserved))
+		}
+		ft.VerifySnapshot(t, snap, map[string]sets.Set[string]{"node1": nil})
+		verifyPodGroupState(t, snap, pg.Namespace, pg.Name, nil, nil)
+		assertUndoLogCleared(t, cs)
+	})
+
+	t.Run("Reserve failure on second pod during re-assumption returns Error and rolls back without preemption", func(t *testing.T) {
+		plugin := newFakeReservePlugin()
+		// Return Unschedulable (rather than Error) to verify scheduleWorkloadWithoutPreemption
+		// promotes any re-assumption failure to fwk.Error and skips preemption.
+		plugin.failOn = func(pod *v1.Pod, call int) *fwk.Status {
+			if pod.Name == "pod2" && call == 2 {
+				return fwk.NewStatus(fwk.Unschedulable, "injected reserve failure")
+			}
+			return nil
+		}
+		victimPod := makeScheduledTestPod("victim", "node1", "", "2")
+		cs, snap, pg := setup(t, "6", []*v1.Pod{victimPod}, plugin)
+		pod1 := testutils.MakePod("pod1", pg.Name, "2")
+		pod2 := testutils.MakePod("pod2", pg.Name, "2")
+
+		preemptionEntered := false
+		opts := NewScheduleWorkloadOptions(false)
+		opts.PotentialVictims = func(yield func(PreemptionVictim) bool) {
+			preemptionEntered = true
+			yield(&testVictim{name: "victim", pods: []*v1.Pod{victimPod}})
+		}
+
+		result := cs.ScheduleWorkload(t.Context(), []*v1.Pod{pod1, pod2}, opts)
+		if result.Status.Code() != fwk.Error {
+			t.Fatalf("ScheduleWorkload() status code = %v, want %v (msg=%q)", result.Status.Code(), fwk.Error, result.Status.Message())
+		}
+		if !strings.Contains(result.Status.Message(), "injected reserve failure") {
+			t.Errorf("ScheduleWorkload() status message = %q, want substring %q", result.Status.Message(), "injected reserve failure")
+		}
+		if len(result.PodResults) != 0 {
+			t.Errorf("len(PodResults) = %d, want 0", len(result.PodResults))
+		}
+		if preemptionEntered || result.WaitingForPreemption || len(result.PreemptionVictims) != 0 {
+			t.Errorf("expected preemption to be skipped, got entered=%v waiting=%v victims=%v",
+				preemptionEntered, result.WaitingForPreemption, victimNames(result.PreemptionVictims))
+		}
+		if diff := cmp.Diff(map[string]int{"pod1": 2, "pod2": 2}, plugin.reserveCalls); diff != "" {
+			t.Errorf("reserveCalls mismatch (-want +got):\n%s", diff)
+		}
+		if plugin.unreserveCalls["pod1"] != 2 {
+			t.Errorf("unreserveCalls[pod1] = %d, want 2 (initial rollback + re-assumption rollback)", plugin.unreserveCalls["pod1"])
+		}
+		if plugin.reserved.Len() != 0 {
+			t.Errorf("reserved pods after rollback = %v, want empty", sets.List(plugin.reserved))
+		}
+		if pod1.Spec.NodeName != "" || pod2.Spec.NodeName != "" {
+			t.Errorf("expected input pod NodeNames to stay empty, got pod1=%q pod2=%q", pod1.Spec.NodeName, pod2.Spec.NodeName)
+		}
+		ft.VerifySnapshot(t, snap, map[string]sets.Set[string]{"node1": sets.New("victim")})
+		verifyPodGroupState(t, snap, pg.Namespace, pg.Name, nil, nil)
+		assertUndoLogCleared(t, cs)
+	})
+}
+
+func TestSchedulePods_MultiNodeRotation(t *testing.T) {
+	upstreamsync.InitMetricsOnce()
+	nodeNames := []string{"node-0", "node-1", "node-2"}
+	nodes := make([]*v1.Node, len(nodeNames))
+	for i, name := range nodeNames {
+		nodes[i] = st.MakeNode().Name(name).Capacity(map[v1.ResourceName]string{
+			v1.ResourceCPU:    "4",
+			v1.ResourceMemory: "8Gi",
+			v1.ResourcePods:   "10",
+		}).Obj()
+	}
+	wantNodes := []string{"node-0", "node-1", "node-2", "node-0", "node-1"}
+
+	newSnapshot := func(t *testing.T) (*ClusterSnapshot, *fwk.Placement) {
+		t.Helper()
+		ctx := t.Context()
+		snap := cache.NewSnapshot(nil, nodes)
+		fts := plfeature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate)
+		registerPlugins := []tf.RegisterPluginFunc{
+			tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+			tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+			tf.RegisterPluginAsExtensions(noderesources.Name, func(ctx context.Context, _ runtime.Object, fh fwk.Handle) (fwk.Plugin, error) {
+				return noderesources.NewFit(ctx, &schedulerapi.NodeResourcesFitArgs{
+					ScoringStrategy: &schedulerapi.ScoringStrategy{Type: schedulerapi.LeastAllocated},
+				}, fh, fts)
+			}, "PreFilter", "Filter"),
+		}
+		fwkInst, err := tf.NewFramework(ctx, registerPlugins, v1.DefaultSchedulerName,
+			frameworkruntime.WithSnapshotSharedLister(snap),
+			frameworkruntime.WithParallelism(1),
+		)
+		if err != nil {
+			t.Fatalf("tf.NewFramework failed: %v", err)
+		}
+		profiles := &upstreamsync.ProfileMap{
+			Map: profile.Map{v1.DefaultSchedulerName: fwkInst},
+		}
+		slframework.ApplySimulationNeutralizers(profiles)
+
+		cs := New(snap, profiles, 0)
+		placement, err := cs.MakePlacement(nodeNames)
+		if err != nil {
+			t.Fatalf("MakePlacement failed: %v", err)
+		}
+		return cs, placement
+	}
+
+	assertSelectedNodes := func(t *testing.T, results []SchedulingResult) {
+		t.Helper()
+		got := make([]string, len(results))
+		for i, r := range results {
+			if !r.Status.IsSuccess() {
+				t.Fatalf("results[%d] (%s) status code = %v, want Success (msg=%q)", i, r.Pod.Name, r.Status.Code(), r.Status.Message())
+			}
+			got[i] = r.SelectedNodeName
+		}
+		if diff := cmp.Diff(wantNodes, got); diff != "" {
+			t.Errorf("selected nodes mismatch (-want +got):\n%s", diff)
+		}
+	}
+
+	t.Run("SchedulePods", func(t *testing.T) {
+		cs, placement := newSnapshot(t)
+		pods := make([]*v1.Pod, len(wantNodes))
+		for i := range pods {
+			pods[i] = testutils.MakePod(fmt.Sprintf("pod-%d", i), "", "1")
+		}
+		results, err := cs.SchedulePods(t.Context(), pods, placement, SchedulePodsOptions{})
+		if err != nil {
+			t.Fatalf("SchedulePods failed: %v", err)
+		}
+		assertSelectedNodes(t, results)
+	})
+
+	t.Run("SchedulePodsByTemplate", func(t *testing.T) {
+		cs, placement := newSnapshot(t)
+		template := &v1.PodTemplateSpec{
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{{
+					Name:      "container",
+					Resources: v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}},
+				}},
+			},
+		}
+		results, err := cs.SchedulePodsByTemplate(t.Context(), template, placement, len(wantNodes), SchedulePodsByTemplateOptions{})
+		if err != nil {
+			t.Fatalf("SchedulePodsByTemplate failed: %v", err)
+		}
+		assertSelectedNodes(t, results)
+	})
 }

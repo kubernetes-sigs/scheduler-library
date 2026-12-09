@@ -55,14 +55,16 @@ type Simulator interface {
 	// slice holds one result per attempted pod, each carrying a copy of the pod the attempt was made
 	// for, with the selected node set when it was scheduled. On a pod that was not scheduled
 	// Spec.NodeName is left as it came in, so it is empty unless the caller already set one.
-	// Each pod goes to the first feasible node found: Score plugins are not used, and
+	// It reuses one SchedulingAlgorithm across the batch, so each pod starts scanning from where the
+	// previous pod left off and takes the first feasible node found. Score plugins are not used, and
 	// PercentageOfNodesToScore only matters when filter extenders are configured.
 	SchedulePods(ctx context.Context, pods []*v1.Pod, placement *fwk.Placement, opts snapshot.SchedulePodsOptions) ([]snapshot.SchedulingResult, error)
 
 	// SchedulePodsByTemplate schedules as many pods created from the template as fit, up to maxPods.
 	// It stops at the first pod that does not fit, as the next identical one would not fit either;
 	// each SchedulingResult carries the generated pod, which is the only way to learn what was
-	// scheduled. Like SchedulePods, it places each pod on the first feasible node found.
+	// scheduled. Like SchedulePods, it reuses one SchedulingAlgorithm across the batch, rotating
+	// the starting node so each pod takes the first feasible node found from where the previous pod left off.
 	SchedulePodsByTemplate(ctx context.Context, template *v1.PodTemplateSpec, placement *fwk.Placement, maxPods int, opts snapshot.SchedulePodsByTemplateOptions) ([]snapshot.SchedulingResult, error)
 
 	// ScheduleWorkload schedules the given pods belonging to the same hierarchy using the workload-aware scheduling algorithm.

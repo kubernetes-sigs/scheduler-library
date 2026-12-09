@@ -16,6 +16,7 @@ package snapshot
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	v1 "k8s.io/api/core/v1"
@@ -34,15 +35,15 @@ import (
 func BuildGroupHierarchyForTest(
 	snapshot *cache.Snapshot,
 	pods []*v1.Pod,
-) (*framework.PodGroupInfo, error) {
+) (*framework.QueuedPodGroupInfo, error) {
 	return buildPodGroupHierarchy(snapshot, pods)
 }
 
-// buildPodGroupHierarchy validates pods and constructs the PodGroupInfo hierarchy tree.
+// buildPodGroupHierarchy validates pods and constructs the QueuedPodGroupInfo hierarchy tree.
 func buildPodGroupHierarchy(
 	snapshot *cache.Snapshot,
 	pods []*v1.Pod,
-) (*framework.PodGroupInfo, error) {
+) (*framework.QueuedPodGroupInfo, error) {
 	if len(pods) == 0 {
 		return nil, fmt.Errorf("pods list is empty")
 	}
@@ -52,12 +53,37 @@ func buildPodGroupHierarchy(
 		return nil, err
 	}
 
-	podsByPodGroup := groupPodsByPodGroups(pods)
-	podGroupInfosMap, err := buildPodGroupInfosMap(snapshot, namespace, podsByPodGroup)
+	podGroupNames := sets.New[string]()
+	for _, pod := range pods {
+		podGroupNames.Insert(*pod.Spec.SchedulingGroup.PodGroupName)
+	}
+	podGroupInfosMap, err := buildPodGroupInfosMap(snapshot, namespace, podGroupNames)
 	if err != nil {
 		return nil, err
 	}
-	return buildHierarchy(snapshot, namespace, podGroupInfosMap)
+	root, err := buildHierarchy(snapshot, namespace, podGroupInfosMap)
+	if err != nil {
+		return nil, err
+	}
+	queuedPGI := &framework.QueuedPodGroupInfo{
+		PodGroupInfo: root,
+	}
+	for i, pod := range pods {
+		podInfo, err := framework.NewPodInfo(pod)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create pod info for pod %q: %w", pod.Name, err)
+		}
+		queuedPGI.AddPod(&framework.QueuedPodInfo{
+			PodInfo: podInfo,
+			QueueingParams: framework.QueueingParams{
+				// Monotonically increasing timestamps preserve input order for equal-priority
+				// pods in QueuedPodGroupInfo.AddPod (via PodGroupMemberPodsOrderingFunc),
+				// instead of falling back to alphabetical pod-name ordering.
+				Timestamp: time.Unix(0, int64(i)),
+			},
+		})
+	}
+	return queuedPGI, nil
 }
 
 // validatePods checks whether each pod belongs to a pod group and all pods belong to the same namespace.
@@ -99,25 +125,15 @@ func isPodGroupMember(pod *v1.Pod) bool {
 		*pod.Spec.SchedulingGroup.PodGroupName != ""
 }
 
-// groupPodsByPodGroups groups pods by their pod group names.
-func groupPodsByPodGroups(pods []*v1.Pod) map[string][]*v1.Pod {
-	podsByPodGroup := make(map[string][]*v1.Pod)
-	for _, pod := range pods {
-		pgName := *pod.Spec.SchedulingGroup.PodGroupName
-		podsByPodGroup[pgName] = append(podsByPodGroup[pgName], pod)
-	}
-	return podsByPodGroup
-}
-
 // buildPodGroupInfosMap constructs a map of PodGroupInfo nodes keyed by their EntityKey.
 func buildPodGroupInfosMap(
 	snapshot *cache.Snapshot,
 	namespace string,
-	podsByPodGroup map[string][]*v1.Pod,
+	podGroupNames sets.Set[string],
 ) (map[fwk.EntityKey]*framework.PodGroupInfo, error) {
-	podGroupInfosMap := make(map[fwk.EntityKey]*framework.PodGroupInfo, len(podsByPodGroup))
+	podGroupInfosMap := make(map[fwk.EntityKey]*framework.PodGroupInfo, len(podGroupNames))
 
-	for pgName, pgPods := range podsByPodGroup {
+	for pgName := range podGroupNames {
 		pg, err := getPodGroup(snapshot, pgName, namespace)
 		if err != nil {
 			return nil, err
@@ -125,7 +141,6 @@ func buildPodGroupInfosMap(
 		key := fwk.PodGroupKey(namespace, pgName)
 
 		pgi := framework.NewPodGroupInfo(fwk.NewGenericPodGroup(pg))
-		pgi.UnscheduledPods = pgPods
 		podGroupInfosMap[key] = pgi
 	}
 	return podGroupInfosMap, nil
