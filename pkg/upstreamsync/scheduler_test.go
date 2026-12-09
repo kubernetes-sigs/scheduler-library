@@ -45,7 +45,7 @@ type testNoopPodNominator struct{}
 func (testNoopPodNominator) AddNominatedPod(klog.Logger, fwk.PodInfo, *fwk.NominatingInfo) {}
 func (testNoopPodNominator) DeleteNominatedPodIfExists(*v1.Pod)                            {}
 func (testNoopPodNominator) UpdateNominatedPod(klog.Logger, *v1.Pod, fwk.PodInfo)          {}
-func (testNoopPodNominator) NominatedPodsForNode(string) []fwk.PodInfo                     { return nil }
+func (testNoopPodNominator) NominatedPodsForNode(klog.Logger, string) []fwk.PodInfo        { return nil }
 
 func TestNumFeasibleNodesToFind(t *testing.T) {
 	tests := []struct {

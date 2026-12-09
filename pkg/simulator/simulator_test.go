@@ -491,30 +491,59 @@ func TestNewClusterSnapshot_PodGroupScheduling(t *testing.T) {
 		v1.ResourcePods:   "10",
 	}).Obj()}
 
-	pg := testutils.MakeGangPodGroup("test-gang", "", 2)
-
-	snap, err := sim.NewClusterSnapshot(ctx, nil, nodes, []*schedulingv1beta1.PodGroup{pg}, nil)
-	if err != nil {
-		t.Fatalf("failed to create snapshot with pod groups: %v", err)
+	tests := []struct {
+		name               string
+		podGroups          []*schedulingv1beta1.PodGroup
+		compositePodGroups []*schedulingv1beta1.CompositePodGroup
+		pods               []*v1.Pod
+	}{
+		{
+			name:      "pod group",
+			podGroups: []*schedulingv1beta1.PodGroup{testutils.MakeGangPodGroup("test-gang", "", 2)},
+			pods: []*v1.Pod{
+				testutils.MakePod("pod1", "test-gang", "1"),
+				testutils.MakePod("pod2", "test-gang", "1"),
+			},
+		},
+		{
+			name: "composite pod group",
+			podGroups: []*schedulingv1beta1.PodGroup{
+				testutils.MakeGangPodGroup("child-pg-1", "test-cpg", 1),
+				testutils.MakeGangPodGroup("child-pg-2", "test-cpg", 1),
+			},
+			compositePodGroups: []*schedulingv1beta1.CompositePodGroup{
+				testutils.MakeGangCompositePodGroup("test-cpg", "", 2),
+			},
+			pods: []*v1.Pod{
+				testutils.MakePod("pod1", "child-pg-1", "1"),
+				testutils.MakePod("pod2", "child-pg-2", "1"),
+			},
+		},
 	}
 
-	pod1 := testutils.MakePod("pod1", "test-gang", "1")
-	pod2 := testutils.MakePod("pod2", "test-gang", "1")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			snap, err := sim.NewClusterSnapshot(ctx, nil, nodes, tc.podGroups, tc.compositePodGroups)
+			if err != nil {
+				t.Fatalf("failed to create snapshot with pod groups: %v", err)
+			}
 
-	result := snap.ScheduleWorkload(ctx, []*v1.Pod{pod1, pod2}, snapshot.NewScheduleWorkloadOptions(false))
-	if !result.Status.IsSuccess() {
-		t.Fatalf("Expected workload to schedule successfully, got status: %v", result.Status)
-	}
-	if len(result.PodResults) != 2 {
-		t.Fatalf("Expected 2 results, got %d", len(result.PodResults))
-	}
-	for _, r := range result.PodResults {
-		if !r.Status.IsSuccess() {
-			t.Errorf("Expected pod %s to schedule successfully, got: %v", r.Pod.Name, r.Status)
-		}
-		if r.SelectedNodeName != "node1" {
-			t.Errorf("Expected pod %s on node1, got %q", r.Pod.Name, r.SelectedNodeName)
-		}
+			result := snap.ScheduleWorkload(ctx, tc.pods, snapshot.NewScheduleWorkloadOptions(false))
+			if !result.Status.IsSuccess() {
+				t.Fatalf("Expected workload to schedule successfully, got status: %v", result.Status)
+			}
+			if len(result.PodResults) != len(tc.pods) {
+				t.Fatalf("Expected %d results, got %d", len(tc.pods), len(result.PodResults))
+			}
+			for _, r := range result.PodResults {
+				if !r.Status.IsSuccess() {
+					t.Errorf("Expected pod %s to schedule successfully, got: %v", r.Pod.Name, r.Status)
+				}
+				if r.SelectedNodeName != "node1" {
+					t.Errorf("Expected pod %s on node1, got %q", r.Pod.Name, r.SelectedNodeName)
+				}
+			}
+		})
 	}
 }
 
@@ -622,10 +651,6 @@ func TestMultipleSnapshotsAndStates_NoInformerIndexerPanic(t *testing.T) {
 }
 
 func TestDRASnapshotIsolation(t *testing.T) {
-	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-		features.DynamicResourceAllocation: true,
-	})
-
 	ctx := t.Context()
 	driverName := "test-driver.cdi.k8s.io"
 	className := "dra-test-class"
@@ -1257,6 +1282,85 @@ func TestNewSchedulingSimulator_PercentageOfNodesToScore(t *testing.T) {
 			}
 			if got := profiles.Map[v1.DefaultSchedulerName].PercentageOfNodesToScore(); !ptr.Equal(got, tc.wantProfilePercentage) {
 				t.Errorf("profile PercentageOfNodesToScore() = %v, want %v", got, tc.wantProfilePercentage)
+			}
+		})
+	}
+}
+
+func TestNewClusterSnapshot_PodGroupErrors(t *testing.T) {
+	pg := testutils.MakeGangPodGroup("pg1", "", 1)
+	cpg := testutils.MakeBasicCompositePodGroup("cpg1", "")
+
+	tests := []struct {
+		name               string
+		genericWorkload    bool
+		compositePodGroup  bool
+		podGroups          []*schedulingv1beta1.PodGroup
+		compositePodGroups []*schedulingv1beta1.CompositePodGroup
+		wantErr            string
+	}{
+		{
+			name:            "pod group with GenericWorkload disabled",
+			genericWorkload: false,
+			podGroups:       []*schedulingv1beta1.PodGroup{pg},
+			wantErr:         "generic workload feature gate is disabled",
+		},
+		{
+			name:               "composite pod group with CompositePodGroup disabled",
+			genericWorkload:    true,
+			compositePodGroup:  false,
+			compositePodGroups: []*schedulingv1beta1.CompositePodGroup{cpg},
+			wantErr:            "composite pod group feature gate is disabled",
+		},
+		{
+			name:            "nil pod group",
+			genericWorkload: true,
+			podGroups:       []*schedulingv1beta1.PodGroup{nil},
+			wantErr:         "pod group is nil",
+		},
+		{
+			name:               "nil composite pod group",
+			genericWorkload:    true,
+			compositePodGroup:  true,
+			compositePodGroups: []*schedulingv1beta1.CompositePodGroup{nil},
+			wantErr:            "composite pod group is nil",
+		},
+		{
+			name:            "duplicate pod group",
+			genericWorkload: true,
+			podGroups:       []*schedulingv1beta1.PodGroup{pg, pg.DeepCopy()},
+			wantErr:         "already exists in snapshot",
+		},
+		{
+			name:               "duplicate composite pod group",
+			genericWorkload:    true,
+			compositePodGroup:  true,
+			compositePodGroups: []*schedulingv1beta1.CompositePodGroup{cpg, cpg.DeepCopy()},
+			wantErr:            "already exists in snapshot",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:                 tc.genericWorkload,
+				features.TopologyAwareWorkloadScheduling: tc.compositePodGroup,
+				features.CompositePodGroup:               tc.compositePodGroup,
+			})
+
+			ctx := t.Context()
+			client := fake.NewClientset()
+			sim, err := NewSchedulingSimulator(ctx, minimalConfig(), ReadonlyClient{client: client}, informers.NewSharedInformerFactory(client, 0))
+			if err != nil {
+				t.Fatalf("NewSchedulingSimulator failed: %v", err)
+			}
+
+			snap, err := sim.NewClusterSnapshot(ctx, nil, nil, tc.podGroups, tc.compositePodGroups)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("NewClusterSnapshot err = %v, want it to contain %q", err, tc.wantErr)
+			}
+			if snap != nil {
+				t.Errorf("NewClusterSnapshot returned non-nil Simulator on error")
 			}
 		})
 	}

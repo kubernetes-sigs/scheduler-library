@@ -27,7 +27,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	v1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1354,7 +1353,7 @@ func TestScheduleWorkload(t *testing.T) {
 		existingPods        []*v1.Pod
 		unscheduledPods     []*v1.Pod
 		podGroups           []*schedulingv1beta1.PodGroup
-		compositePodGroups  []*schedulingv1alpha3.CompositePodGroup
+		compositePodGroups  []*schedulingv1beta1.CompositePodGroup
 		pods                []*v1.Pod
 		opts                ScheduleWorkloadOptions
 		expectResults       []SchedulingResult
@@ -1392,7 +1391,7 @@ func TestScheduleWorkload(t *testing.T) {
 			name:               "Success - schedule composite pod group",
 			nodes:              []*v1.Node{node8CPU},
 			podGroups:          []*schedulingv1beta1.PodGroup{leafPG1, leafPG2},
-			compositePodGroups: []*schedulingv1alpha3.CompositePodGroup{rootCPG},
+			compositePodGroups: []*schedulingv1beta1.CompositePodGroup{rootCPG},
 			pods:               []*v1.Pod{leafPod1, leafPod2},
 			opts:               NewScheduleWorkloadOptions(false),
 			expectResults: []SchedulingResult{
@@ -1422,9 +1421,9 @@ func TestScheduleWorkload(t *testing.T) {
 			pods:               []*v1.Pod{heavyPod1, heavyPod2, heavyPod3},
 			opts:               NewScheduleWorkloadOptions(false),
 			expectResults: []SchedulingResult{
-				{Pod: heavyPod1, SelectedNodeName: "", Status: fwk.NewStatus(fwk.Unschedulable, "0/1 placements are available, first placement status: minCount (3) cannot be satisfied: 1 scheduled, 1 remaining")},
+				{Pod: heavyPod1, SelectedNodeName: "", Status: fwk.NewStatus(fwk.Unschedulable, "0/1 placements are available, first placement status: scheduling policy's minimum threshold (3) cannot be satisfied: 1 scheduled, 1 unschedulable, 1 not-evaluated")},
 				{Pod: heavyPod2, SelectedNodeName: "", Status: fwk.NewStatus(fwk.Unschedulable, "0/1 nodes are available: 1 Insufficient cpu.")},
-				{Pod: heavyPod3, SelectedNodeName: "", Status: fwk.NewStatus(fwk.Unschedulable, "0/1 placements are available, first placement status: minCount (3) cannot be satisfied: 1 scheduled, 1 remaining")},
+				{Pod: heavyPod3, SelectedNodeName: "", Status: fwk.NewStatus(fwk.Unschedulable, "0/1 placements are available, first placement status: scheduling policy's minimum threshold (3) cannot be satisfied: 1 scheduled, 1 unschedulable, 1 not-evaluated")},
 			},
 			expectSnapshotState: map[string]sets.Set[string]{"node1": nil},
 		},
@@ -1432,7 +1431,7 @@ func TestScheduleWorkload(t *testing.T) {
 			name:               "Failure - composite pod group unschedulable rolls back snapshot reservations",
 			nodes:              []*v1.Node{node4CPU},
 			podGroups:          []*schedulingv1beta1.PodGroup{leafPG1, leafPG2, leafPG3},
-			compositePodGroups: []*schedulingv1alpha3.CompositePodGroup{testutils.MakeGangCompositePodGroup(rootCPG.Name, "", 3)},
+			compositePodGroups: []*schedulingv1beta1.CompositePodGroup{testutils.MakeGangCompositePodGroup(rootCPG.Name, "", 3)},
 			pods:               []*v1.Pod{heavyLeafPod1, heavyLeafPod2, heavyLeafPod3},
 			opts:               NewScheduleWorkloadOptions(false),
 			expectResults: []SchedulingResult{
@@ -1806,7 +1805,7 @@ func verifySnapshotPodGroups(
 	t *testing.T,
 	snap *cache.Snapshot,
 	wantPodGroups []*schedulingv1beta1.PodGroup,
-	wantCompositePodGroups []*schedulingv1alpha3.CompositePodGroup,
+	wantCompositePodGroups []*schedulingv1beta1.CompositePodGroup,
 ) {
 	t.Helper()
 
@@ -1850,7 +1849,7 @@ func verifySnapshotPodGroups(
 		t.Errorf("snapshot podGroups mismatch (-want +got):\n%s", diff)
 	}
 
-	wantCPGMap := make(map[fwk.EntityKey]*schedulingv1alpha3.CompositePodGroup, len(wantCompositePodGroups))
+	wantCPGMap := make(map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup, len(wantCompositePodGroups))
 	for _, cpg := range wantCompositePodGroups {
 		key := fwk.CompositePodGroupKey(cpg.Namespace, cpg.Name)
 		wantCPGMap[key] = cpg
@@ -1872,7 +1871,7 @@ func verifySnapshotPodGroups(
 		}
 	}
 
-	gotCPGMap := make(map[fwk.EntityKey]*schedulingv1alpha3.CompositePodGroup)
+	gotCPGMap := make(map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup)
 	gotChildren := make(map[fwk.EntityKey]sets.Set[fwk.EntityKey])
 	cpgIter := compositePodGroupStates.MapRange()
 	for cpgIter.Next() {
@@ -1882,7 +1881,7 @@ func verifySnapshotPodGroups(
 			t.Errorf("empty compositePodGroupStateSnapshot left in snapshot for key %s", key)
 		}
 		if cpgField := writableField(cpgs.Elem(), "compositePodGroup"); !cpgField.IsNil() {
-			gotCPGMap[key] = cpgField.Interface().(*schedulingv1alpha3.CompositePodGroup)
+			gotCPGMap[key] = cpgField.Interface().(*schedulingv1beta1.CompositePodGroup)
 		}
 		state, err := snap.CompositePodGroupStates().Get(key.Namespace, key.Name)
 		if err != nil {
@@ -1922,11 +1921,11 @@ func TestSnapshot_AddPodGroups(t *testing.T) {
 		name                   string
 		initPods               []*v1.Pod
 		initPodGroups          []*schedulingv1beta1.PodGroup
-		initCompositePodGroups []*schedulingv1alpha3.CompositePodGroup
+		initCompositePodGroups []*schedulingv1beta1.CompositePodGroup
 		addPodGroups           []*schedulingv1beta1.PodGroup
-		addCompositePodGroups  []*schedulingv1alpha3.CompositePodGroup
+		addCompositePodGroups  []*schedulingv1beta1.CompositePodGroup
 		wantPodGroups          []*schedulingv1beta1.PodGroup
-		wantCompositePodGroups []*schedulingv1alpha3.CompositePodGroup
+		wantCompositePodGroups []*schedulingv1beta1.CompositePodGroup
 		wantErr                bool
 	}{
 		{
@@ -1937,23 +1936,23 @@ func TestSnapshot_AddPodGroups(t *testing.T) {
 		{
 			name:                   "Add hierarchical pod groups and composite pod groups",
 			addPodGroups:           []*schedulingv1beta1.PodGroup{leafPG1, leafPG2},
-			addCompositePodGroups:  []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1, cpg2},
+			addCompositePodGroups:  []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1, cpg2},
 			wantPodGroups:          []*schedulingv1beta1.PodGroup{leafPG1, leafPG2},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1, cpg2},
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1, cpg2},
 		},
 		{
 			name:                   "Add child pod group when parent composite pod group already exists",
-			initCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1},
 			addPodGroups:           []*schedulingv1beta1.PodGroup{leafPG1},
 			wantPodGroups:          []*schedulingv1beta1.PodGroup{leafPG1},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1},
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1},
 		},
 		{
 			name:                   "Add parent composite pod group when child pod group already exists",
 			initPodGroups:          []*schedulingv1beta1.PodGroup{leafPG1},
-			addCompositePodGroups:  []*schedulingv1alpha3.CompositePodGroup{cpg1},
+			addCompositePodGroups:  []*schedulingv1beta1.CompositePodGroup{cpg1},
 			wantPodGroups:          []*schedulingv1beta1.PodGroup{leafPG1},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{cpg1},
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{cpg1},
 		},
 		{
 			name:          "Add pod group when pods belonging to it already exist in snapshot",
@@ -1976,17 +1975,17 @@ func TestSnapshot_AddPodGroups(t *testing.T) {
 		},
 		{
 			name:                   "Fallback on error when adding already existing composite pod group rolls back added pod groups and composite pod groups",
-			initCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{cpg2},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{cpg2},
 			addPodGroups:           []*schedulingv1beta1.PodGroup{leafPG1, leafPG2},
-			addCompositePodGroups:  []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1, cpg2},
+			addCompositePodGroups:  []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1, cpg2},
 			wantPodGroups:          nil,
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{cpg2},
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{cpg2},
 			wantErr:                true,
 		},
 		{
 			name:                   "Fallback on error when adding duplicate composite pod groups in same call rolls back all additions",
 			addPodGroups:           []*schedulingv1beta1.PodGroup{leafPG1},
-			addCompositePodGroups:  []*schedulingv1alpha3.CompositePodGroup{cpg1, cpg1},
+			addCompositePodGroups:  []*schedulingv1beta1.CompositePodGroup{cpg1, cpg1},
 			wantPodGroups:          nil,
 			wantCompositePodGroups: nil,
 			wantErr:                true,
@@ -2003,7 +2002,7 @@ func TestSnapshot_AddPodGroups(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			snap := cache.NewTestSnapshotWithCompositePodGroups(tc.initPods, nil, tc.initPodGroups, tc.initCompositePodGroups)
+			snap := cache.NewTestSnapshotWithPodGroups(tc.initPods, nil, tc.initPodGroups, tc.initCompositePodGroups)
 			cs := New(snap, nil, 0)
 
 			err := cs.Transaction(t.Context(), func() (TransactionResult, error) {
@@ -2061,11 +2060,11 @@ func TestSnapshot_RemovePodGroups(t *testing.T) {
 		name                    string
 		initPods                []*v1.Pod
 		initPodGroups           []*schedulingv1beta1.PodGroup
-		initCompositePodGroups  []*schedulingv1alpha3.CompositePodGroup
+		initCompositePodGroups  []*schedulingv1beta1.CompositePodGroup
 		removePodGroups         []*schedulingv1beta1.PodGroup
-		removeCompositePodGroup []*schedulingv1alpha3.CompositePodGroup
+		removeCompositePodGroup []*schedulingv1beta1.CompositePodGroup
 		wantPodGroups           []*schedulingv1beta1.PodGroup
-		wantCompositePodGroups  []*schedulingv1alpha3.CompositePodGroup
+		wantCompositePodGroups  []*schedulingv1beta1.CompositePodGroup
 		wantErr                 bool
 	}{
 		{
@@ -2077,24 +2076,24 @@ func TestSnapshot_RemovePodGroups(t *testing.T) {
 		{
 			name:                    "Remove entire hierarchy of pod groups and composite pod groups",
 			initPodGroups:           []*schedulingv1beta1.PodGroup{leafPG1, leafPG2},
-			initCompositePodGroups:  []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1, cpg2},
+			initCompositePodGroups:  []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1, cpg2},
 			removePodGroups:         []*schedulingv1beta1.PodGroup{leafPG1, leafPG2},
-			removeCompositePodGroup: []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1, cpg2},
+			removeCompositePodGroup: []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1, cpg2},
 			wantPodGroups:           nil,
 			wantCompositePodGroups:  nil,
 		},
 		{
 			name:                   "Remove child pod group unlinks it from parent composite pod group",
 			initPodGroups:          []*schedulingv1beta1.PodGroup{leafPG1, leafPG2},
-			initCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1},
 			removePodGroups:        []*schedulingv1beta1.PodGroup{leafPG1},
 			wantPodGroups:          []*schedulingv1beta1.PodGroup{leafPG2},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1},
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1},
 		},
 		{
 			name:                   "Remove child pod group using lightweight lookup object unlinks it from parent composite pod group",
 			initPodGroups:          []*schedulingv1beta1.PodGroup{leafPG1, leafPG2},
-			initCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1},
 			removePodGroups: []*schedulingv1beta1.PodGroup{
 				{
 					ObjectMeta: metav1.ObjectMeta{
@@ -2104,12 +2103,12 @@ func TestSnapshot_RemovePodGroups(t *testing.T) {
 				},
 			},
 			wantPodGroups:          []*schedulingv1beta1.PodGroup{leafPG2},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1},
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1},
 		},
 		{
 			name:                   "Fallback on error when removing with lightweight object restores full original pod group",
 			initPodGroups:          []*schedulingv1beta1.PodGroup{leafPG1},
-			initCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1},
 			removePodGroups: []*schedulingv1beta1.PodGroup{
 				{
 					ObjectMeta: metav1.ObjectMeta{
@@ -2120,14 +2119,14 @@ func TestSnapshot_RemovePodGroups(t *testing.T) {
 				pg2,
 			},
 			wantPodGroups:          []*schedulingv1beta1.PodGroup{leafPG1},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1},
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1},
 			wantErr:                true,
 		},
 		{
 			name:                    "Remove parent composite pod group while child pod group remains",
 			initPodGroups:           []*schedulingv1beta1.PodGroup{leafPG1},
-			initCompositePodGroups:  []*schedulingv1alpha3.CompositePodGroup{cpg1},
-			removeCompositePodGroup: []*schedulingv1alpha3.CompositePodGroup{cpg1},
+			initCompositePodGroups:  []*schedulingv1beta1.CompositePodGroup{cpg1},
+			removeCompositePodGroup: []*schedulingv1beta1.CompositePodGroup{cpg1},
 			wantPodGroups:           []*schedulingv1beta1.PodGroup{leafPG1},
 			wantCompositePodGroups:  nil,
 		},
@@ -2155,28 +2154,28 @@ func TestSnapshot_RemovePodGroups(t *testing.T) {
 		{
 			name:                    "Fallback on error when removing non-existent composite pod group restores removed pod groups and composite pod groups",
 			initPodGroups:           []*schedulingv1beta1.PodGroup{leafPG1, leafPG2},
-			initCompositePodGroups:  []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1},
+			initCompositePodGroups:  []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1},
 			removePodGroups:         []*schedulingv1beta1.PodGroup{leafPG1, leafPG2},
-			removeCompositePodGroup: []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1, cpg2},
+			removeCompositePodGroup: []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1, cpg2},
 			wantPodGroups:           []*schedulingv1beta1.PodGroup{leafPG1, leafPG2},
-			wantCompositePodGroups:  []*schedulingv1alpha3.CompositePodGroup{rootCPG, cpg1},
+			wantCompositePodGroups:  []*schedulingv1beta1.CompositePodGroup{rootCPG, cpg1},
 			wantErr:                 true,
 		},
 		{
 			name:                    "Fallback on error when removing same composite pod group twice in one call",
 			initPodGroups:           []*schedulingv1beta1.PodGroup{leafPG1},
-			initCompositePodGroups:  []*schedulingv1alpha3.CompositePodGroup{cpg1},
+			initCompositePodGroups:  []*schedulingv1beta1.CompositePodGroup{cpg1},
 			removePodGroups:         []*schedulingv1beta1.PodGroup{leafPG1},
-			removeCompositePodGroup: []*schedulingv1alpha3.CompositePodGroup{cpg1, cpg1},
+			removeCompositePodGroup: []*schedulingv1beta1.CompositePodGroup{cpg1, cpg1},
 			wantPodGroups:           []*schedulingv1beta1.PodGroup{leafPG1},
-			wantCompositePodGroups:  []*schedulingv1alpha3.CompositePodGroup{cpg1},
+			wantCompositePodGroups:  []*schedulingv1beta1.CompositePodGroup{cpg1},
 			wantErr:                 true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			snap := cache.NewTestSnapshotWithCompositePodGroups(tc.initPods, nil, tc.initPodGroups, tc.initCompositePodGroups)
+			snap := cache.NewTestSnapshotWithPodGroups(tc.initPods, nil, tc.initPodGroups, tc.initCompositePodGroups)
 			cs := New(snap, nil, 0)
 
 			err := cs.Transaction(t.Context(), func() (TransactionResult, error) {
