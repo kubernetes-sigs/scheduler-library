@@ -730,7 +730,7 @@ func buildFailedWorkloadPodResults(
 		for _, pRes := range groupResult.PodResults {
 			results = append(results, SchedulingResult{
 				Pod:              pRes.GetPod(),
-				Status:           pRes.GetStatus(),
+				Status:           resolvePodFailureStatus(pRes, algResultsMap),
 				SelectedNodeName: "",
 				CycleState:       pRes.GetCycleState(),
 			})
@@ -738,6 +738,21 @@ func buildFailedWorkloadPodResults(
 	}
 	walk(root)
 	return results
+}
+
+func resolvePodFailureStatus(
+	pRes upstreamsync.AlgorithmResult,
+	algResultsMap map[fwk.EntityKey]*upstreamsync.PodGroupAlgorithmResult,
+) *fwk.Status {
+	status := pRes.GetStatus()
+	key := pRes.GetFailedAncestor()
+	if key == nil || key.Type != fwk.CompositePodGroupKeyType {
+		return status
+	}
+	ancestor := algResultsMap[*key]
+	return fwk.NewStatus(status.Code()).WithPlugin(status.Plugin()).WithError(
+		fmt.Errorf("%w: %w", status.AsError(), ancestor.Status.AsError()),
+	)
 }
 
 // buildWorkloadPodResults converts PodGroupPostFilterResult to SchedulingResult.

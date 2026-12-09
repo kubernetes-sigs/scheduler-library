@@ -1436,9 +1436,9 @@ func TestScheduleWorkload(t *testing.T) {
 			pods:               []*v1.Pod{heavyLeafPod1, heavyLeafPod2, heavyLeafPod3},
 			opts:               NewScheduleWorkloadOptions(false),
 			expectResults: []SchedulingResult{
-				{Pod: heavyLeafPod1, SelectedNodeName: "", Status: fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable`)},
+				{Pod: heavyLeafPod1, SelectedNodeName: "", Status: fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable: 0/1 placements are available, first placement status: minCount (3) cannot be satisfied: 1 scheduled, 1 remaining`)},
 				{Pod: heavyLeafPod2, SelectedNodeName: "", Status: fwk.NewStatus(fwk.Unschedulable, "0/1 nodes are available: 1 Insufficient cpu.")},
-				{Pod: heavyLeafPod3, SelectedNodeName: "", Status: fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable`)},
+				{Pod: heavyLeafPod3, SelectedNodeName: "", Status: fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable: 0/1 placements are available, first placement status: minCount (3) cannot be satisfied: 1 scheduled, 1 remaining`)},
 			},
 			expectSnapshotState: map[string]sets.Set[string]{"node1": nil},
 		},
@@ -3955,6 +3955,155 @@ func TestScheduleWorkload_UsesPodGroupPostFilterResult(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.wantResult, got, cmp.AllowUnexported(expectedResult{})); diff != "" {
 				t.Errorf("ScheduleWorkload() result mismatch (-want +got) (status: %v):\n%s", result.Status, diff)
+			}
+		})
+	}
+}
+
+type fakeGroupRejectPlacementPlugin struct {
+	rejectGroup string
+	reason      string
+}
+
+var _ fwk.PlacementGeneratePlugin = (*fakeGroupRejectPlacementPlugin)(nil)
+
+func (p *fakeGroupRejectPlacementPlugin) Name() string {
+	return "FakeGroupRejectPlacement"
+}
+
+func (p *fakeGroupRejectPlacementPlugin) GeneratePlacements(_ context.Context, _ fwk.PodGroupCycleState, podGroup fwk.PodGroupInfo, parentPlacement *fwk.Placement) (*fwk.GeneratePlacementsResult, *fwk.Status) {
+	if p.rejectGroup != "" && podGroup.GetName() == p.rejectGroup {
+		return nil, fwk.NewStatus(fwk.Unschedulable, p.reason)
+	}
+	return &fwk.GeneratePlacementsResult{Placements: []*fwk.Placement{parentPlacement}}, nil
+}
+
+func TestScheduleWorkload_ResolveAncestorFailure(t *testing.T) {
+	node := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "16",
+		v1.ResourceMemory: "16Gi",
+		v1.ResourcePods:   "20",
+	}).Obj()
+
+	const superpodReason = "no single superpod has enough free slots (needed 2)"
+
+	statusCmpOpt := cmp.Transformer("Status", func(s *fwk.Status) struct {
+		Code    fwk.Code
+		Message string
+	} {
+		return struct {
+			Code    fwk.Code
+			Message string
+		}{Code: s.Code(), Message: s.Message()}
+	})
+
+	tests := []struct {
+		name            string
+		rejectGroup     string
+		cpgs            []*schedulingv1alpha3.CompositePodGroup
+		pgs             []*schedulingv1beta1.PodGroup
+		pods            []*v1.Pod
+		wantStatusCode  fwk.Code
+		wantPodStatuses map[string]*fwk.Status
+	}{
+		{
+			name:        "2-level CPG failure surfaces concrete root CPG status on leaf pods",
+			rejectGroup: "root-cpg",
+			cpgs: []*schedulingv1alpha3.CompositePodGroup{
+				testutils.MakeGangCompositePodGroup("root-cpg", "", 2),
+			},
+			pgs: []*schedulingv1beta1.PodGroup{
+				testutils.MakeGangPodGroup("leaf-pg1", "root-cpg", 1),
+				testutils.MakeGangPodGroup("leaf-pg2", "root-cpg", 1),
+			},
+			pods: []*v1.Pod{
+				testutils.MakePod("p1", "leaf-pg1", "2"),
+				testutils.MakePod("p2", "leaf-pg2", "2"),
+			},
+			wantStatusCode: fwk.Unschedulable,
+			wantPodStatuses: map[string]*fwk.Status{
+				"p1": fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable: `+superpodReason),
+				"p2": fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable: `+superpodReason),
+			},
+		},
+		{
+			name:        "3-level CPG failure surfaces intermediate CPG status on its pods and root status on sibling",
+			rejectGroup: "mid-cpg",
+			cpgs: []*schedulingv1alpha3.CompositePodGroup{
+				testutils.MakeGangCompositePodGroup("root-cpg", "", 2),
+				testutils.MakeGangCompositePodGroup("mid-cpg", "root-cpg", 2),
+			},
+			pgs: []*schedulingv1beta1.PodGroup{
+				testutils.MakeGangPodGroup("driver-pg", "root-cpg", 1),
+				testutils.MakeGangPodGroup("leaf-pg1", "mid-cpg", 1),
+				testutils.MakeGangPodGroup("leaf-pg2", "mid-cpg", 1),
+			},
+			pods: []*v1.Pod{
+				testutils.MakePod("driver", "driver-pg", "1"),
+				testutils.MakePod("w1", "leaf-pg1", "2"),
+				testutils.MakePod("w2", "leaf-pg2", "2"),
+			},
+			wantStatusCode: fwk.Unschedulable,
+			wantPodStatuses: map[string]*fwk.Status{
+				"driver": fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable: 0/1 placements are available, first placement status: minCount (2) cannot be satisfied: 1 scheduled, 0 remaining`),
+				"w1":     fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "mid-cpg" is unschedulable: `+superpodReason),
+				"w2":     fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "mid-cpg" is unschedulable: `+superpodReason),
+			},
+		},
+		{
+			name: "success leaves pod statuses nil",
+			cpgs: []*schedulingv1alpha3.CompositePodGroup{
+				testutils.MakeGangCompositePodGroup("root-cpg", "", 2),
+			},
+			pgs: []*schedulingv1beta1.PodGroup{
+				testutils.MakeGangPodGroup("leaf-pg1", "root-cpg", 1),
+				testutils.MakeGangPodGroup("leaf-pg2", "root-cpg", 1),
+			},
+			pods: []*v1.Pod{
+				testutils.MakePod("p1", "leaf-pg1", "2"),
+				testutils.MakePod("p2", "leaf-pg2", "2"),
+			},
+			wantStatusCode: fwk.Success,
+			wantPodStatuses: map[string]*fwk.Status{
+				"p1": nil,
+				"p2": nil,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			var opts []ft.SnapshotTestOption
+			if tt.rejectGroup != "" {
+				plugin := &fakeGroupRejectPlacementPlugin{rejectGroup: tt.rejectGroup, reason: superpodReason}
+				opts = append(opts,
+					ft.WithProfileModifier(func(prof *schedulerapi.KubeSchedulerProfile) {
+						prof.Plugins.PlacementGenerate.Enabled = []schedulerapi.Plugin{{Name: plugin.Name()}}
+					}),
+					ft.WithOutOfTreeRegistry(frameworkruntime.Registry{
+						plugin.Name(): func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+							return plugin, nil
+						},
+					}),
+				)
+			}
+
+			profileMap, snap, err := ft.SetupSnapshotTestWithPodGroups(ctx, t, nil, []*v1.Node{node}, tt.pgs, tt.cpgs, opts...)
+			if err != nil {
+				t.Fatalf("SetupSnapshotTestWithPodGroups failed: %v", err)
+			}
+
+			res := New(snap, profileMap, 0).ScheduleWorkload(ctx, tt.pods, NewScheduleWorkloadOptions(true))
+			if res.Status.Code() != tt.wantStatusCode {
+				t.Fatalf("Status.Code() = %v, want %v (status: %v)", res.Status.Code(), tt.wantStatusCode, res.Status)
+			}
+			gotPodStatuses := make(map[string]*fwk.Status, len(res.PodResults))
+			for _, pRes := range res.PodResults {
+				gotPodStatuses[pRes.Pod.Name] = pRes.Status
+			}
+			if diff := cmp.Diff(tt.wantPodStatuses, gotPodStatuses, statusCmpOpt); diff != "" {
+				t.Errorf("PodResults statuses mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

@@ -271,6 +271,8 @@ type AlgorithmResult struct {
 	pod            *v1.Pod
 	podInfo        *framework.PodInfo
 	status         *fwk.Status
+	// failedAncestor is the key of the nearest failed ancestor group that caused this pod to fail.
+	failedAncestor *fwk.EntityKey
 	cycleState     fwk.CycleState
 }
 
@@ -307,6 +309,13 @@ func (ar *AlgorithmResult) GetCycleState() fwk.CycleState {
 // UPSTREAM-DIFF: Added getter since AlgorithmResult fields are unexported and status gets inspected beyond package boundaries.
 func (ar *AlgorithmResult) GetStatus() *fwk.Status {
 	return ar.status
+}
+
+// GetFailedAncestor returns the key of the nearest failed ancestor group that caused this pod to fail.
+//
+// UPSTREAM-DIFF: mirrors PodScheduledResult.FailedAncestor (proposed upstream in Kubernetes 1.39).
+func (ar *AlgorithmResult) GetFailedAncestor() *fwk.EntityKey {
+	return ar.failedAncestor
 }
 
 // SchedulePod runs a scheduling algorithm for individual pod.
