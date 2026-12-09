@@ -19,13 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"reflect"
 	"slices"
 
 	v1 "k8s.io/api/core/v1"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
 
@@ -588,7 +586,7 @@ func (s *ClusterSnapshot) addUnscheduledPodGroupMembers(ctx context.Context, pod
 		// Store a copy, since the pod group state keeps it by reference and the input pod changes on success.
 		podCopy := pod.DeepCopy()
 		podCopy.Spec.NodeName = ""
-		if err := s.addPodGroupMember(podCopy); err != nil {
+		if err := s.schedulerSnapshot.AddPodGroupMember(podCopy); err != nil {
 			return nil, fmt.Errorf("failed to add pod %s to its pod group state: %w", klog.KObj(pod), err)
 		}
 
@@ -600,7 +598,7 @@ func (s *ClusterSnapshot) addUnscheduledPodGroupMembers(ctx context.Context, pod
 				return
 			}
 			podRemoved = true
-			if err := s.removePodGroupMember(podCopy); err != nil {
+			if err := s.schedulerSnapshot.RemovePodGroupMember(podCopy); err != nil {
 				logger.Error(err, "Failed to remove pod group member during state revert", "pod", klog.KObj(podCopy))
 			}
 		}
@@ -779,13 +777,17 @@ func (s *ClusterSnapshot) AddPodGroup(ctx context.Context, pg *schedulingv1beta1
 	if pg == nil {
 		return fmt.Errorf("pod group is nil")
 	}
+	if !utilfeature.DefaultFeatureGate.Enabled(features.GenericWorkload) {
+		return fmt.Errorf("generic workload feature gate is disabled")
+	}
 	pgCopy := pg.DeepCopy()
-	if err := s.addPodGroup(pgCopy); err != nil {
+	gpg := fwk.NewGenericPodGroup(pgCopy)
+	if err := s.schedulerSnapshot.AddGenericPodGroup(gpg); err != nil {
 		return err
 	}
 	logger := klog.FromContext(ctx)
 	s.undoLog.registerOperation(func() {
-		if _, err := s.removePodGroup(pgCopy); err != nil {
+		if err := s.schedulerSnapshot.RemoveGenericPodGroup(gpg); err != nil {
 			logger.Error(err, "failed to remove pod group during state revert", "podGroup", klog.KObj(pgCopy))
 		}
 	})
@@ -799,13 +801,17 @@ func (s *ClusterSnapshot) RemovePodGroup(ctx context.Context, pg *schedulingv1be
 	if pg == nil {
 		return fmt.Errorf("pod group is nil")
 	}
-	removedPG, err := s.removePodGroup(pg)
+	existingPG, err := s.schedulerSnapshot.PodGroups().Get(pg.Namespace, pg.Name)
 	if err != nil {
 		return err
 	}
+	if err := s.schedulerSnapshot.RemoveGenericPodGroup(fwk.NewGenericPodGroup(existingPG)); err != nil {
+		return err
+	}
+	removedPG := existingPG.DeepCopy()
 	logger := klog.FromContext(ctx)
 	s.undoLog.registerOperation(func() {
-		if err := s.addPodGroup(removedPG); err != nil {
+		if err := s.schedulerSnapshot.AddGenericPodGroup(fwk.NewGenericPodGroup(removedPG)); err != nil {
 			logger.Error(err, "failed to restore pod group during state revert", "podGroup", klog.KObj(removedPG))
 		}
 	})
@@ -819,13 +825,17 @@ func (s *ClusterSnapshot) AddCompositePodGroup(ctx context.Context, cpg *schedul
 	if cpg == nil {
 		return fmt.Errorf("composite pod group is nil")
 	}
+	if !utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup) {
+		return fmt.Errorf("composite pod group feature gate is disabled")
+	}
 	cpgCopy := cpg.DeepCopy()
-	if err := s.addCompositePodGroup(cpgCopy); err != nil {
+	gpg := fwk.NewGenericCompositePodGroup(cpgCopy)
+	if err := s.schedulerSnapshot.AddGenericPodGroup(gpg); err != nil {
 		return err
 	}
 	logger := klog.FromContext(ctx)
 	s.undoLog.registerOperation(func() {
-		if _, err := s.removeCompositePodGroup(cpgCopy); err != nil {
+		if err := s.schedulerSnapshot.RemoveGenericPodGroup(gpg); err != nil {
 			logger.Error(err, "failed to remove composite pod group during state revert", "compositePodGroup", klog.KObj(cpgCopy))
 		}
 	})
@@ -839,330 +849,20 @@ func (s *ClusterSnapshot) RemoveCompositePodGroup(ctx context.Context, cpg *sche
 	if cpg == nil {
 		return fmt.Errorf("composite pod group is nil")
 	}
-	removedCPG, err := s.removeCompositePodGroup(cpg)
+	existingCPG, err := s.schedulerSnapshot.CompositePodGroups().Get(cpg.Namespace, cpg.Name)
 	if err != nil {
 		return err
 	}
+	if err := s.schedulerSnapshot.RemoveGenericPodGroup(fwk.NewGenericCompositePodGroup(existingCPG)); err != nil {
+		return err
+	}
+	removedCPG := existingCPG.DeepCopy()
 	logger := klog.FromContext(ctx)
 	s.undoLog.registerOperation(func() {
-		if err := s.addCompositePodGroup(removedCPG); err != nil {
+		if err := s.schedulerSnapshot.AddGenericPodGroup(fwk.NewGenericCompositePodGroup(removedCPG)); err != nil {
 			logger.Error(err, "failed to restore composite pod group during state revert", "compositePodGroup", klog.KObj(removedCPG))
 		}
 	})
 	s.stateVersionForPreemption++
 	return nil
-}
-
-// UPSTREAM-DIFF:
-//   - Upstream kubernetes PR #142177 (https://github.com/kubernetes/kubernetes/pull/142177)
-//     adds AddGenericPodGroup and RemoveGenericPodGroup directly to cache.Snapshot.
-//   - Upstream kubernetes PR #144202 (https://github.com/kubernetes/kubernetes/pull/144202)
-//     adds AddPodGroupMember, UpdatePodGroupMember and RemovePodGroupMember directly to cache.Snapshot.
-//
-// Migration Plan:
-// When go.mod updates k8s.io/kubernetes to a version that includes PR #142177 and PR #144202:
-// 1. Delete all reflection helper functions and types below:
-//    - writableField
-//    - addPodGroup
-//    - removePodGroup
-//    - addCompositePodGroup
-//    - removeCompositePodGroup
-//    - addPodGroupMember
-//    - removePodGroupMember
-//    - podGroupKeyOf
-//    - podGroupStateWithMember
-//    - deletePodGroupState
-//    - podGroupStateData and its methods
-//    - podGroupStateDataOf
-//    - addChildToParent
-//    - removeChildFromParent
-//    - getOrCreatePodGroupState
-//    - getOrCreateCompositePodGroupState
-//    - podGroupEmpty
-//    - compositePodGroupEmpty
-// 2. Change AddPodGroup and AddCompositePodGroup to call s.schedulerSnapshot.AddGenericPodGroup.
-//    Preserve DeepCopy() on input objects because AddGenericPodGroup does not copy the passed object.
-// 3. Change RemovePodGroup and RemoveCompositePodGroup to look up the existing object in the
-//    snapshot first, pass that existing object to s.schedulerSnapshot.RemoveGenericPodGroup,
-//    and store existing.DeepCopy() in the undo log.
-// 4. Change addUnscheduledPodGroupMembers to call s.schedulerSnapshot.AddPodGroupMember and
-//    s.schedulerSnapshot.RemovePodGroupMember instead of addPodGroupMember and removePodGroupMember.
-// 5. Keep the public ClusterSnapshot methods unchanged so callers do not break.
-
-func writableField(v reflect.Value, name string) reflect.Value {
-	f := v.FieldByName(name)
-	return reflect.NewAt(f.Type(), f.Addr().UnsafePointer()).Elem()
-}
-
-// addPodGroupMember adds the pod to its pod group state in the snapshot,
-// creating the state if it does not exist yet.
-// Depending on the NodeName, the pod is tracked as either assigned or unscheduled.
-// It returns an error if the pod is already in its pod group state.
-// The pod is stored by reference and must not be mutated afterwards.
-// The change only affects the snapshot and is reverted by the next Cache.UpdateSnapshot.
-// This function is not thread safe, so it should be executed when no other routines can write/read from the snapshot.
-//
-// UPSTREAM-DIFF: copy of Snapshot.AddPodGroupMember from PR #144202, accessing the unexported
-// fields of cache.Snapshot through reflection. It doesn't bump the generation, so callers must revert
-// the change through the undo log rather than rely on Cache.UpdateSnapshot.
-func (s *ClusterSnapshot) addPodGroupMember(pod *v1.Pod) error {
-	rv := reflect.ValueOf(s.schedulerSnapshot).Elem()
-	if !rv.FieldByName("genericWorkloadEnabled").Bool() {
-		return fmt.Errorf("generic workload feature gate is disabled")
-	}
-	key, err := podGroupKeyOf(pod)
-	if err != nil {
-		return err
-	}
-	state := s.getOrCreatePodGroupState(rv, key)
-	pgs := podGroupStateDataOf(state)
-	if _, ok := pgs.allPods[pod.UID]; ok {
-		return fmt.Errorf("pod %s already exists in pod group state %s", klog.KObj(pod), key)
-	}
-	pgs.addPod(pod)
-	return nil
-}
-
-// removePodGroupMember removes the pod from its pod group state in the snapshot,
-// deleting the state once it has neither pods nor a PodGroup object.
-// The change only affects the snapshot and is reverted by the next Cache.UpdateSnapshot.
-// This function is not thread safe, so it should be executed when no other routines can write/read from the snapshot.
-//
-// UPSTREAM-DIFF: copy of Snapshot.RemovePodGroupMember from PR #144202, accessing the unexported
-// fields of cache.Snapshot through reflection. It doesn't bump the generation, so callers must revert
-// the change through the undo log rather than rely on Cache.UpdateSnapshot.
-func (s *ClusterSnapshot) removePodGroupMember(pod *v1.Pod) error {
-	rv := reflect.ValueOf(s.schedulerSnapshot).Elem()
-	if !rv.FieldByName("genericWorkloadEnabled").Bool() {
-		return fmt.Errorf("generic workload feature gate is disabled")
-	}
-	key, err := podGroupKeyOf(pod)
-	if err != nil {
-		return err
-	}
-	pgs, err := podGroupStateWithMember(rv, key, pod)
-	if err != nil {
-		return err
-	}
-	pgs.deletePod(pod.UID)
-	if pgs.empty() {
-		deletePodGroupState(rv, key)
-	}
-	return nil
-}
-
-func podGroupKeyOf(pod *v1.Pod) (fwk.EntityKey, error) {
-	if len(pod.UID) == 0 {
-		return fwk.EntityKey{}, fmt.Errorf("pod %s has an empty UID", klog.KObj(pod))
-	}
-	if pod.Spec.SchedulingGroup == nil || pod.Spec.SchedulingGroup.PodGroupName == nil {
-		return fwk.EntityKey{}, fmt.Errorf("pod %s does not belong to a pod group", klog.KObj(pod))
-	}
-	return fwk.PodGroupKey(pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName), nil
-}
-
-func podGroupStateWithMember(rv reflect.Value, key fwk.EntityKey, pod *v1.Pod) (podGroupStateData, error) {
-	state := writableField(rv, "podGroupStates").MapIndex(reflect.ValueOf(key))
-	if !state.IsValid() {
-		return podGroupStateData{}, fmt.Errorf("pod group state %s not found in snapshot", key)
-	}
-	pgs := podGroupStateDataOf(state)
-	if _, ok := pgs.allPods[pod.UID]; !ok {
-		return podGroupStateData{}, fmt.Errorf("pod %s not found in pod group state %s", klog.KObj(pod), key)
-	}
-	return pgs, nil
-}
-
-// deletePodGroupState removes the pod group state with the given key from rv, the reflected cache.Snapshot.
-func deletePodGroupState(rv reflect.Value, key fwk.EntityKey) {
-	writableField(rv, "podGroupStates").SetMapIndex(reflect.ValueOf(key), reflect.Value{})
-}
-
-// podGroupStateData gives access to the pod tracking fields of a pod group state stored in cache.Snapshot.
-// The maps and sets are shared with the pod group state, so changes made through them apply to the snapshot.
-// addPod, deletePod, and empty are methods similar to internal methods of cache.podGroupStateData in k8s.io/kubernetes v1.37.0.
-//
-// UPSTREAM-DIFF: unlike upstream, addPod and deletePod leave the generation unchanged.
-// Cache.UpdateSnapshot skips the pod group states whose generation matches the cache's, so it may keep these changes;
-// they are reverted through the undo log instead, which ClusterState.SyncSnapshot runs (ResetMutations) before Cache.UpdateSnapshot.
-type podGroupStateData struct {
-	// state is the *podGroupStateSnapshot value in cache.Snapshot's podGroupStates map.
-	state           reflect.Value
-	allPods         map[types.UID]*v1.Pod
-	unscheduledPods sets.Set[types.UID]
-	assumedPods     map[types.UID]*v1.Pod
-	assignedPods    sets.Set[types.UID]
-}
-
-// podGroupStateDataOf reads the pod tracking fields of the given *podGroupStateSnapshot value.
-func podGroupStateDataOf(state reflect.Value) podGroupStateData {
-	data := state.Elem()
-	return podGroupStateData{
-		state:           state,
-		allPods:         writableField(data, "allPods").Interface().(map[types.UID]*v1.Pod),
-		unscheduledPods: writableField(data, "unscheduledPods").Interface().(sets.Set[types.UID]),
-		assumedPods:     writableField(data, "assumedPods").Interface().(map[types.UID]*v1.Pod),
-		assignedPods:    writableField(data, "assignedPods").Interface().(sets.Set[types.UID]),
-	}
-}
-
-func (d podGroupStateData) addPod(pod *v1.Pod) {
-	d.allPods[pod.UID] = pod
-	if pod.Spec.NodeName != "" {
-		d.assignedPods.Insert(pod.UID)
-		d.unscheduledPods.Delete(pod.UID)
-		delete(d.assumedPods, pod.UID)
-	} else {
-		d.unscheduledPods.Insert(pod.UID)
-	}
-}
-
-func (d podGroupStateData) deletePod(podUID types.UID) {
-	delete(d.allPods, podUID)
-	d.unscheduledPods.Delete(podUID)
-	delete(d.assumedPods, podUID)
-	d.assignedPods.Delete(podUID)
-}
-
-func (d podGroupStateData) empty() bool {
-	return podGroupEmpty(d.state)
-}
-
-func (s *ClusterSnapshot) addPodGroup(pg *schedulingv1beta1.PodGroup) error {
-	key := fwk.PodGroupKey(pg.Namespace, pg.Name)
-	rv := reflect.ValueOf(s.schedulerSnapshot).Elem()
-
-	pgs := s.getOrCreatePodGroupState(rv, key)
-	pgField := writableField(pgs.Elem(), "podGroup")
-	if !pgField.IsNil() {
-		return fmt.Errorf("pod group %s already exists in snapshot", key)
-	}
-	pgField.Set(reflect.ValueOf(pg))
-
-	s.addChildToParent(rv, key, pg.Namespace, pg.Spec.ParentCompositePodGroupName)
-	return nil
-}
-
-func (s *ClusterSnapshot) removePodGroup(pg *schedulingv1beta1.PodGroup) (*schedulingv1beta1.PodGroup, error) {
-	key := fwk.PodGroupKey(pg.Namespace, pg.Name)
-	rv := reflect.ValueOf(s.schedulerSnapshot).Elem()
-	pgsMap := writableField(rv, "podGroupStates")
-	keyVal := reflect.ValueOf(key)
-
-	pgs := pgsMap.MapIndex(keyVal)
-	if !pgs.IsValid() || pgs.Elem().FieldByName("podGroup").IsNil() {
-		return nil, fmt.Errorf("pod group %s not found in snapshot", key)
-	}
-	existingPG := writableField(pgs.Elem(), "podGroup").Interface().(*schedulingv1beta1.PodGroup)
-	writableField(pgs.Elem(), "podGroup").SetZero()
-	if podGroupEmpty(pgs) {
-		pgsMap.SetMapIndex(keyVal, reflect.Value{})
-	}
-
-	s.removeChildFromParent(rv, key, existingPG.Namespace, existingPG.Spec.ParentCompositePodGroupName)
-	return existingPG.DeepCopy(), nil
-}
-
-func (s *ClusterSnapshot) addCompositePodGroup(cpg *schedulingv1beta1.CompositePodGroup) error {
-	key := fwk.CompositePodGroupKey(cpg.Namespace, cpg.Name)
-	rv := reflect.ValueOf(s.schedulerSnapshot).Elem()
-
-	cpgs := s.getOrCreateCompositePodGroupState(rv, key)
-	cpgField := writableField(cpgs.Elem(), "compositePodGroup")
-	if !cpgField.IsNil() {
-		return fmt.Errorf("composite pod group %s already exists in snapshot", key)
-	}
-	cpgField.Set(reflect.ValueOf(cpg))
-
-	s.addChildToParent(rv, key, cpg.Namespace, cpg.Spec.ParentCompositePodGroupName)
-	return nil
-}
-
-func (s *ClusterSnapshot) removeCompositePodGroup(cpg *schedulingv1beta1.CompositePodGroup) (*schedulingv1beta1.CompositePodGroup, error) {
-	key := fwk.CompositePodGroupKey(cpg.Namespace, cpg.Name)
-	rv := reflect.ValueOf(s.schedulerSnapshot).Elem()
-	cpgsMap := writableField(rv, "compositePodGroupStates")
-	keyVal := reflect.ValueOf(key)
-
-	cpgs := cpgsMap.MapIndex(keyVal)
-	if !cpgs.IsValid() || cpgs.Elem().FieldByName("compositePodGroup").IsNil() {
-		return nil, fmt.Errorf("composite pod group %s not found in snapshot", key)
-	}
-	existingCPG := writableField(cpgs.Elem(), "compositePodGroup").Interface().(*schedulingv1beta1.CompositePodGroup)
-	writableField(cpgs.Elem(), "compositePodGroup").SetZero()
-	if compositePodGroupEmpty(cpgs) {
-		cpgsMap.SetMapIndex(keyVal, reflect.Value{})
-	}
-
-	s.removeChildFromParent(rv, key, existingCPG.Namespace, existingCPG.Spec.ParentCompositePodGroupName)
-	return existingCPG.DeepCopy(), nil
-}
-
-func (s *ClusterSnapshot) addChildToParent(rv reflect.Value, childKey fwk.EntityKey, namespace string, parentName *string) {
-	if !rv.FieldByName("compositePodGroupEnabled").Bool() || parentName == nil || *parentName == "" {
-		return
-	}
-	parentKey := fwk.CompositePodGroupKey(namespace, *parentName)
-	parent := s.getOrCreateCompositePodGroupState(rv, parentKey)
-	children := writableField(parent.Elem(), "children").Interface().(sets.Set[fwk.EntityKey])
-	children.Insert(childKey)
-}
-
-func (s *ClusterSnapshot) removeChildFromParent(rv reflect.Value, childKey fwk.EntityKey, namespace string, parentName *string) {
-	if !rv.FieldByName("compositePodGroupEnabled").Bool() || parentName == nil || *parentName == "" {
-		return
-	}
-	parentKey := fwk.CompositePodGroupKey(namespace, *parentName)
-	cpgsMap := writableField(rv, "compositePodGroupStates")
-	parentKeyVal := reflect.ValueOf(parentKey)
-	if parent := cpgsMap.MapIndex(parentKeyVal); parent.IsValid() {
-		children := writableField(parent.Elem(), "children").Interface().(sets.Set[fwk.EntityKey])
-		children.Delete(childKey)
-		if compositePodGroupEmpty(parent) {
-			cpgsMap.SetMapIndex(parentKeyVal, reflect.Value{})
-		}
-	}
-}
-
-func (s *ClusterSnapshot) getOrCreatePodGroupState(rv reflect.Value, key fwk.EntityKey) reflect.Value {
-	pgsMap := writableField(rv, "podGroupStates")
-	if pgsMap.IsNil() {
-		pgsMap.Set(reflect.MakeMap(pgsMap.Type()))
-	}
-	keyVal := reflect.ValueOf(key)
-	pgs := pgsMap.MapIndex(keyVal)
-	if !pgs.IsValid() {
-		pgs = reflect.New(pgsMap.Type().Elem().Elem())
-		for _, field := range []string{"allPods", "unscheduledPods", "assumedPods", "assignedPods"} {
-			f := writableField(pgs.Elem(), field)
-			f.Set(reflect.MakeMap(f.Type()))
-		}
-		pgsMap.SetMapIndex(keyVal, pgs)
-	}
-	return pgs
-}
-
-func (s *ClusterSnapshot) getOrCreateCompositePodGroupState(rv reflect.Value, key fwk.EntityKey) reflect.Value {
-	cpgsMap := writableField(rv, "compositePodGroupStates")
-	if cpgsMap.IsNil() {
-		cpgsMap.Set(reflect.MakeMap(cpgsMap.Type()))
-	}
-	keyVal := reflect.ValueOf(key)
-	cpgs := cpgsMap.MapIndex(keyVal)
-	if !cpgs.IsValid() {
-		cpgs = reflect.New(cpgsMap.Type().Elem().Elem())
-		writableField(cpgs.Elem(), "children").Set(reflect.ValueOf(sets.New[fwk.EntityKey]()))
-		cpgsMap.SetMapIndex(keyVal, cpgs)
-	}
-	return cpgs
-}
-
-func podGroupEmpty(pgs reflect.Value) bool {
-	return pgs.Elem().FieldByName("podGroup").IsNil() &&
-		pgs.Elem().FieldByName("allPods").Len() == 0
-}
-
-func compositePodGroupEmpty(cpgs reflect.Value) bool {
-	return cpgs.Elem().FieldByName("compositePodGroup").IsNil() &&
-		cpgs.Elem().FieldByName("children").Len() == 0
 }
