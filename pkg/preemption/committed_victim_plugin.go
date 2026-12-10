@@ -28,11 +28,10 @@ import (
 type CommittedVictimPlugin struct {
 }
 
-// TODO(#72): implement SignPlugin to enable opportunistic batching.
-// The Filter result depends on whether committed victims have been set in the root
-// PodGroupCycleState (present in Pass 1 of ScheduleWorkload, absent in Pass 2 and Pass 3),
-// so any cached opportunistic batch must be invalidated when the cycle state changes.
-var _ fwk.FilterPlugin = &CommittedVictimPlugin{}
+var (
+	_ fwk.FilterPlugin = &CommittedVictimPlugin{}
+	_ fwk.SignPlugin   = &CommittedVictimPlugin{}
+)
 
 // CommittedVictimPluginName is the framework registration name of CommittedVictimPlugin.
 const CommittedVictimPluginName = "SchedulerLibrary_CommittedVictimPlugin"
@@ -60,6 +59,17 @@ func (c *CommittedVictimPlugin) Filter(ctx context.Context, state fwk.CycleState
 		return fwk.NewStatus(fwk.Unschedulable, "node is occupied by a committed victim")
 	}
 	return nil
+}
+
+// SignPod signs every pod and adds nothing to its signature, because Filter looks only at the node
+// and at the committed victims in the root PodGroupCycleState, never at the pod. The victims are
+// set in Pass 1 of ScheduleWorkload only, and ScheduleWorkload starts a new opportunistic batching
+// cycle before Pass 2, so no cached result crosses that change.
+//
+// The plugin sits in every profile's Filter list, and the framework turns signatures off for the
+// whole profile when a Filter plugin can't sign.
+func (c *CommittedVictimPlugin) SignPod(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	return nil, nil
 }
 
 func getRootCycleState(pgState fwk.PodGroupCycleState) fwk.PodGroupCycleState {
