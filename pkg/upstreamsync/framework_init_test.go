@@ -23,7 +23,9 @@ NewFrameworkMap functionality in scheduler-library.
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"go.uber.org/goleak"
 
@@ -31,16 +33,17 @@ import (
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	restclient "k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/events"
 	fwk "k8s.io/kube-scheduler/framework"
 	schedulerapi "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	internalcache "k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
-	"sigs.k8s.io/scheduler-library/pkg/upstreamsync/preemption"
 )
 
 // verifyErr verifies that the given error is the error expected by the test case.
@@ -205,10 +208,8 @@ func TestNewFrameworkMap(t *testing.T) {
 					SchedulerName: "default-scheduler",
 				},
 			}
-			pgInfo := &framework.PodGroupInfo{
-				PodGroup:        &schedulingv1beta1.PodGroup{},
-				UnscheduledPods: []*v1.Pod{pod},
-			}
+			pgInfo := framework.NewPodGroupInfo(fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}))
+			pgInfo.UnscheduledPods = []*v1.Pod{pod}
 			f, err := profileMap.FrameworkForPodGroup(pgInfo)
 			if err != nil {
 				t.Fatalf("FrameworkForPodGroup failed: %v", err)
@@ -218,9 +219,7 @@ func TestNewFrameworkMap(t *testing.T) {
 			}
 		})
 		t.Run("empty pod group returns error", func(t *testing.T) {
-			pgInfo := &framework.PodGroupInfo{
-				PodGroup: &schedulingv1beta1.PodGroup{},
-			}
+			pgInfo := framework.NewPodGroupInfo(fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}))
 			_, err := profileMap.FrameworkForPodGroup(pgInfo)
 			if err == nil {
 				t.Fatal("expected error for empty pod group, got nil")
@@ -311,16 +310,19 @@ func TestNewFrameworkMapSharedDRAManager(t *testing.T) {
 // only checks which manager each framework was given, so none of the methods are ever called.
 type stubPreemptionManager struct {
 	// handle is the Handle the factory created the manager for.
-	handle preemption.Handle
+	handle fwk.Handle
 }
 
-var _ preemption.PreemptionManager = &stubPreemptionManager{}
+var _ fwk.PreemptionManager = &stubPreemptionManager{}
 
-func (s *stubPreemptionManager) GenerateVictims(context.Context, fwk.PodGroupInfo) ([]preemption.PreemptionVictim, *fwk.Status) {
+func (s *stubPreemptionManager) GenerateVictims(context.Context, fwk.PodGroupInfo) ([]fwk.PreemptionVictim, *fwk.Status) {
 	return nil, nil
 }
-func (s *stubPreemptionManager) Executor() preemption.PreemptionExecutor { return nil }
-func (s *stubPreemptionManager) NewReprieveFilter(context.Context, []preemption.PreemptionVictim) preemption.ReprieveFilter {
+func (s *stubPreemptionManager) CompareVictimSets(context.Context, []fwk.PreemptionVictim, []fwk.PreemptionVictim) int {
+	return 0
+}
+func (s *stubPreemptionManager) Executor() fwk.PreemptionExecutor { return nil }
+func (s *stubPreemptionManager) NewReprieveFilter(context.Context, []fwk.PreemptionVictim) fwk.ReprieveFilter {
 	return nil
 }
 
@@ -332,13 +334,18 @@ func TestNewFrameworkMapPreemptionManager(t *testing.T) {
 	tests := []struct {
 		name        string
 		withFactory bool
+		nilFactory  bool
 	}{
 		{
 			name:        "the factory creates a separate PreemptionManager for each profile",
 			withFactory: true,
 		},
 		{
-			name: "without a factory the profiles have no PreemptionManager",
+			name: "without a factory the profiles use the default PreemptionManager",
+		},
+		{
+			name:       "with a nil factory the profiles keep the default PreemptionManager",
+			nilFactory: true,
 		},
 	}
 
@@ -355,10 +362,12 @@ func TestNewFrameworkMapPreemptionManager(t *testing.T) {
 			factoryCalls := 0
 			var opts []FrameworkMapOption
 			if tt.withFactory {
-				opts = append(opts, WithPreemptionManager(func(fh preemption.Handle) preemption.PreemptionManager {
+				opts = append(opts, WithPreemptionManager(func(fh fwk.Handle) fwk.PreemptionManager {
 					factoryCalls++
 					return &stubPreemptionManager{handle: fh}
 				}))
+			} else if tt.nilFactory {
+				opts = append(opts, WithPreemptionManager(nil))
 			}
 
 			profileMap, err := NewFrameworkMap(ctx, comps, fakeRecorderFactory, internalcache.NewEmptySnapshot(), opts...)
@@ -370,19 +379,34 @@ func TestNewFrameworkMapPreemptionManager(t *testing.T) {
 				t.Errorf("factory called %d times, want once per profile (%d)", factoryCalls, len(profiles))
 			}
 			for _, prof := range profiles {
-				pf, ok := profileMap.preemptionFrameworks[prof.SchedulerName]
+				pf, ok := profileMap.Map[prof.SchedulerName]
 				if !ok {
-					t.Fatalf("preemptionFrameworks has no entry for %q", prof.SchedulerName)
+					t.Fatalf("profileMap.Map has no entry for %q", prof.SchedulerName)
 				}
 				got := pf.PreemptionManager()
 				if !tt.withFactory {
-					if got != nil {
-						t.Errorf("profile %q: PreemptionManager() = %v, want nil", prof.SchedulerName, got)
+					if _, ok := got.(*noopActuationPreemptionManager); !ok {
+						t.Errorf("profile %q: PreemptionManager() = %T, want *noopActuationPreemptionManager", prof.SchedulerName, got)
+						continue
+					}
+					exec := got.Executor()
+					if _, ok := exec.(*noopActuationExecutor); !ok {
+						t.Errorf("profile %q: Executor() = %T, want *noopActuationExecutor", prof.SchedulerName, exec)
+						continue
+					}
+					if status := exec.ActuatePodPreemption(ctx, nil, &v1.Pod{}, "DefaultPreemption"); !status.IsSuccess() {
+						t.Errorf("profile %q: ActuatePodPreemption() = %v, want Success", prof.SchedulerName, status)
+					}
+					if status := exec.ActuatePodGroupPreemption(ctx, nil, nil, "DefaultPreemption"); !status.IsSuccess() {
+						t.Errorf("profile %q: ActuatePodGroupPreemption() = %v, want Success", prof.SchedulerName, status)
+					}
+					if actions := client.Actions(); len(actions) != 0 {
+						t.Errorf("profile %q: noop preemption actuation dispatched %d API actions, want 0", prof.SchedulerName, len(actions))
 					}
 					continue
 				}
 				if stub, ok := got.(*stubPreemptionManager); !ok || stub.handle != pf {
-					t.Errorf("profile %q: PreemptionManager() = %v, want the one the factory created for the profile's PreemptionFramework", prof.SchedulerName, got)
+					t.Errorf("profile %q: PreemptionManager() = %v, want the one the factory created for the profile's Framework", prof.SchedulerName, got)
 				}
 			}
 		})
@@ -664,9 +688,39 @@ func TestWithKubeConfig(t *testing.T) {
 	}
 }
 
+type watchStartNotifier struct {
+	watch.Interface
+	once    *sync.Once
+	started chan struct{}
+}
+
+func (w *watchStartNotifier) ResultChan() <-chan watch.Event {
+	w.once.Do(func() { close(w.started) })
+	return w.Interface.ResultChan()
+}
+
 func TestNewFrameworkMapNoGoroutineLeak(t *testing.T) {
 	ctx := t.Context()
 	client := fake.NewClientset()
+
+	// draapi.NewInformerForResourceSlice spawns a watch-converter goroutine
+	// asynchronously after WaitForCacheSyncWithContext returns; that goroutine
+	// calls ResultChan() on the underlying watch. Wait for it before snapshotting
+	// goroutine IDs with goleak.IgnoreCurrent().
+	watchStarted := make(chan struct{})
+	var watchOnce sync.Once
+	client.PrependWatchReactor("resourceslices", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		var opts metav1.ListOptions
+		if watchAction, ok := action.(k8stesting.WatchActionImpl); ok {
+			opts = watchAction.ListOptions
+		}
+		w, err := client.Tracker().Watch(action.GetResource(), action.GetNamespace(), opts)
+		if err != nil {
+			return false, nil, err
+		}
+		return true, &watchStartNotifier{Interface: w, once: &watchOnce, started: watchStarted}, nil
+	})
+
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 
 	comps, err := NewFrameworkComponents(ctx, client, informerFactory)
@@ -679,6 +733,11 @@ func TestNewFrameworkMapNoGoroutineLeak(t *testing.T) {
 	}
 	if err := comps.WaitForHandlersSync(ctx); err != nil {
 		t.Fatalf("comps.WaitForHandlersSync failed: %v", err)
+	}
+	select {
+	case <-watchStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for ResourceSlice watch to start")
 	}
 
 	ignore := goleak.IgnoreCurrent()
