@@ -26,17 +26,22 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler"
 	schedulerapi "k8s.io/kubernetes/pkg/scheduler/apis/config"
+	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	ft "sigs.k8s.io/scheduler-library/pkg/framework/testing"
 	"sigs.k8s.io/scheduler-library/pkg/preemption"
-	"sigs.k8s.io/scheduler-library/pkg/upstreamsync"
 	upstreampreemption "sigs.k8s.io/scheduler-library/pkg/upstreamsync/preemption"
 	"sigs.k8s.io/scheduler-library/pkg/upstreamsync/snapshot"
 	testutils "sigs.k8s.io/scheduler-library/pkg/upstreamsync/testutils"
 )
+
+type noopCacheWrapper struct {
+	cache.Cache
+}
 
 type testVictim struct {
 	name string
@@ -394,10 +399,11 @@ func TestEvaluateWorkloadPreemption(t *testing.T) {
 			}
 
 			workloadPod := testutils.MakePod("w-pod", "gang-pg", tt.workloadCPU)
-			podGroupInfo, err := snapshot.BuildGroupHierarchyForTest(snap, []*v1.Pod{workloadPod})
+			queuedPodGroupInfo, err := snapshot.BuildGroupHierarchyForTest(snap, []*v1.Pod{workloadPod})
 			if err != nil {
 				t.Fatalf("BuildGroupHierarchyForTest failed: %v", err)
 			}
+			podGroupInfo := queuedPodGroupInfo.PodGroupInfo
 			schedFramework, err := profileMap.FrameworkForPodGroup(podGroupInfo)
 			if err != nil {
 				t.Fatalf("FrameworkForPodGroup failed: %v", err)
@@ -406,8 +412,12 @@ func TestEvaluateWorkloadPreemption(t *testing.T) {
 				schedFramework = upstreampreemption.NewPreemptionFramework(schedFramework.Framework, nil)
 			}
 
-			sched := upstreamsync.NewScheduler(snap, 0, 0, nil)
-			baseSchedFn := sched.BuildPodGroupSchedulingFunc(schedFramework, podGroupInfo)
+			podAlg, err := scheduler.NewSchedulingAlgorithm(snap, noopCacheWrapper{})
+			if err != nil {
+				t.Fatalf("NewSchedulingAlgorithm failed: %v", err)
+			}
+			pgAlg := scheduler.NewPodGroupAlgorithm(snap, podAlg)
+			pgSchedFn := pgAlg.BuildPodGroupSchedulingFunc(schedFramework, queuedPodGroupInfo)
 
 			var opts preemption.WorkloadPreemptionOptions
 			if tt.filter != nil {
@@ -418,7 +428,7 @@ func TestEvaluateWorkloadPreemption(t *testing.T) {
 			}
 
 			gotResult, gotVictims, gotStatus := preemption.EvaluateWorkloadPreemption(
-				ctx, schedFramework, framework.NewCycleState(), podGroupInfo, baseSchedFn, opts,
+				ctx, schedFramework, framework.NewCycleState(), podGroupInfo, pgSchedFn, opts,
 			)
 			if gotStatus.Code() != tt.wantStatusCode {
 				t.Fatalf("EvaluateWorkloadPreemption() Status.Code() = %v, want %v (status: %v)", gotStatus.Code(), tt.wantStatusCode, gotStatus)
@@ -426,7 +436,7 @@ func TestEvaluateWorkloadPreemption(t *testing.T) {
 			if !slices.Equal(gotVictims, tt.wantVictims) {
 				t.Errorf("EvaluateWorkloadPreemption() victims = %v, want %v", gotVictims, tt.wantVictims)
 			}
-			if pm := schedFramework.PreemptionManager(); pm != nil {
+			if pm := schedFramework.SimPreemptionManager(); pm != nil {
 				if victims, _ := pm.GenerateVictims(ctx, podGroupInfo); len(victims) != 0 {
 					t.Errorf("GenerateVictims() after EvaluateWorkloadPreemption returned %d victims, want 0", len(victims))
 				}
@@ -523,10 +533,11 @@ func TestEvaluateWorkloadPreemptionReturnsPostFilterResult(t *testing.T) {
 	}
 
 	workloadPod := testutils.MakePod("w-pod", "gang-pg", "4")
-	podGroupInfo, err := snapshot.BuildGroupHierarchyForTest(snap, []*v1.Pod{workloadPod})
+	queuedPodGroupInfo, err := snapshot.BuildGroupHierarchyForTest(snap, []*v1.Pod{workloadPod})
 	if err != nil {
 		t.Fatalf("BuildGroupHierarchyForTest failed: %v", err)
 	}
+	podGroupInfo := queuedPodGroupInfo.PodGroupInfo
 	schedFramework, err := profileMap.FrameworkForPodGroup(podGroupInfo)
 	if err != nil {
 		t.Fatalf("FrameworkForPodGroup failed: %v", err)
@@ -578,15 +589,21 @@ func TestEvaluateWorkloadPreemptionRepeated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SetupSnapshotTestWithPodGroups failed: %v", err)
 	}
-	podGroupInfo, err := snapshot.BuildGroupHierarchyForTest(snap, []*v1.Pod{testutils.MakePod("w-pod", "gang-pg", "4")})
+	queuedPodGroupInfo, err := snapshot.BuildGroupHierarchyForTest(snap, []*v1.Pod{testutils.MakePod("w-pod", "gang-pg", "4")})
 	if err != nil {
 		t.Fatalf("BuildGroupHierarchyForTest failed: %v", err)
 	}
+	podGroupInfo := queuedPodGroupInfo.PodGroupInfo
 	schedFramework, err := profileMap.FrameworkForPodGroup(podGroupInfo)
 	if err != nil {
 		t.Fatalf("FrameworkForPodGroup failed: %v", err)
 	}
-	baseSchedFn := upstreamsync.NewScheduler(snap, 0, 0, nil).BuildPodGroupSchedulingFunc(schedFramework, podGroupInfo)
+	podAlg, err := scheduler.NewSchedulingAlgorithm(snap, noopCacheWrapper{})
+	if err != nil {
+		t.Fatalf("NewSchedulingAlgorithm failed: %v", err)
+	}
+	pgAlg := scheduler.NewPodGroupAlgorithm(snap, podAlg)
+	pgSchedFn := pgAlg.BuildPodGroupSchedulingFunc(schedFramework, queuedPodGroupInfo)
 
 	calls := []struct {
 		opts        preemption.WorkloadPreemptionOptions
@@ -609,7 +626,7 @@ func TestEvaluateWorkloadPreemptionRepeated(t *testing.T) {
 
 	for i, call := range calls {
 		_, gotVictims, gotStatus := preemption.EvaluateWorkloadPreemption(
-			ctx, schedFramework, framework.NewCycleState(), podGroupInfo, baseSchedFn, call.opts,
+			ctx, schedFramework, framework.NewCycleState(), podGroupInfo, pgSchedFn, call.opts,
 		)
 		if !gotStatus.IsSuccess() {
 			t.Fatalf("call %d: EvaluateWorkloadPreemption() status = %v, want success", i+1, gotStatus)
