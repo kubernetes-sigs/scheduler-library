@@ -23,7 +23,9 @@ NewFrameworkMap functionality in scheduler-library.
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"go.uber.org/goleak"
 
@@ -31,9 +33,11 @@ import (
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	restclient "k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/events"
 	fwk "k8s.io/kube-scheduler/framework"
 	schedulerapi "k8s.io/kubernetes/pkg/scheduler/apis/config"
@@ -205,10 +209,8 @@ func TestNewFrameworkMap(t *testing.T) {
 					SchedulerName: "default-scheduler",
 				},
 			}
-			pgInfo := &framework.PodGroupInfo{
-				PodGroup:        &schedulingv1beta1.PodGroup{},
-				UnscheduledPods: []*v1.Pod{pod},
-			}
+			pgInfo := framework.NewPodGroupInfo(fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}))
+			pgInfo.UnscheduledPods = []*v1.Pod{pod}
 			f, err := profileMap.FrameworkForPodGroup(pgInfo)
 			if err != nil {
 				t.Fatalf("FrameworkForPodGroup failed: %v", err)
@@ -218,9 +220,7 @@ func TestNewFrameworkMap(t *testing.T) {
 			}
 		})
 		t.Run("empty pod group returns error", func(t *testing.T) {
-			pgInfo := &framework.PodGroupInfo{
-				PodGroup: &schedulingv1beta1.PodGroup{},
-			}
+			pgInfo := framework.NewPodGroupInfo(fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}))
 			_, err := profileMap.FrameworkForPodGroup(pgInfo)
 			if err == nil {
 				t.Fatal("expected error for empty pod group, got nil")
@@ -374,7 +374,7 @@ func TestNewFrameworkMapPreemptionManager(t *testing.T) {
 				if !ok {
 					t.Fatalf("preemptionFrameworks has no entry for %q", prof.SchedulerName)
 				}
-				got := pf.PreemptionManager()
+				got := pf.SimPreemptionManager()
 				if !tt.withFactory {
 					if got != nil {
 						t.Errorf("profile %q: PreemptionManager() = %v, want nil", prof.SchedulerName, got)
@@ -664,9 +664,39 @@ func TestWithKubeConfig(t *testing.T) {
 	}
 }
 
+type watchStartNotifier struct {
+	watch.Interface
+	once    *sync.Once
+	started chan struct{}
+}
+
+func (w *watchStartNotifier) ResultChan() <-chan watch.Event {
+	w.once.Do(func() { close(w.started) })
+	return w.Interface.ResultChan()
+}
+
 func TestNewFrameworkMapNoGoroutineLeak(t *testing.T) {
 	ctx := t.Context()
 	client := fake.NewClientset()
+
+	// draapi.NewInformerForResourceSlice spawns a watch-converter goroutine
+	// asynchronously after WaitForCacheSyncWithContext returns; that goroutine
+	// calls ResultChan() on the underlying watch. Wait for it before snapshotting
+	// goroutine IDs with goleak.IgnoreCurrent().
+	watchStarted := make(chan struct{})
+	var watchOnce sync.Once
+	client.PrependWatchReactor("resourceslices", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		var opts metav1.ListOptions
+		if watchAction, ok := action.(k8stesting.WatchActionImpl); ok {
+			opts = watchAction.ListOptions
+		}
+		w, err := client.Tracker().Watch(action.GetResource(), action.GetNamespace(), opts)
+		if err != nil {
+			return false, nil, err
+		}
+		return true, &watchStartNotifier{Interface: w, once: &watchOnce, started: watchStarted}, nil
+	})
+
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 
 	comps, err := NewFrameworkComponents(ctx, client, informerFactory)
@@ -679,6 +709,11 @@ func TestNewFrameworkMapNoGoroutineLeak(t *testing.T) {
 	}
 	if err := comps.WaitForHandlersSync(ctx); err != nil {
 		t.Fatalf("comps.WaitForHandlersSync failed: %v", err)
+	}
+	select {
+	case <-watchStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for ResourceSlice watch to start")
 	}
 
 	ignore := goleak.IgnoreCurrent()

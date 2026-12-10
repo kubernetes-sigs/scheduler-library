@@ -38,7 +38,6 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/parallelize"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 	utiltrace "k8s.io/utils/trace"
@@ -391,7 +390,7 @@ func (sched *Scheduler) AssumeAndReserveInCache(ctx context.Context, state fwk.C
 	assumedPodInfo.Pod.Spec.NodeName = nodeName
 	assumedPod := assumedPodInfo.Pod
 	if utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources) {
-		assumedPodInfo.Pod.Status.NodeAllocatableResourceClaimStatuses = dynamicresources.ExtractPodNodeAllocatableResourceClaimStatus(logger, state, nodeName)
+		assumedPodInfo.Pod.Status.ExtraNodeAllocatableResources = framework.GetExtraNodeAllocatableResources(state, nodeName)
 	}
 
 	if err := sched.cache.AssumePod(logger, assumedPod); err != nil {
@@ -531,10 +530,10 @@ func (sched *Scheduler) assume(logger klog.Logger, state fwk.CycleState, assumed
 		// from the cycle state to the assumed pod's status. This ensures that the scheduler's
 		// cached version of the pod reflects the node allocatable resources allocated by the DRA plugin
 		// for this scheduling cycle, making this information available for NodeInfo cache update.
-		// Any potential NodeAllocatableResourceClaimStatuses from a previously failed scheduling attempt is overwritten.
+		// Any potential ExtraNodeAllocatableResources from a previously failed scheduling attempt is overwritten.
 		// This field is not explicitly cleared as the Pod object is reconstructed in handleSchedulingFailure()
 		// before re-queueing.
-		assumedPodInfo.Pod.Status.NodeAllocatableResourceClaimStatuses = dynamicresources.ExtractPodNodeAllocatableResourceClaimStatus(logger, state, host)
+		assumedPodInfo.Pod.Status.ExtraNodeAllocatableResources = framework.GetExtraNodeAllocatableResources(state, host)
 	}
 
 	err := sched.nodeInfoSnapshot.AssumePod(assumedPodInfo)
