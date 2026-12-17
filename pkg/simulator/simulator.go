@@ -25,7 +25,6 @@ import (
 	"sigs.k8s.io/scheduler-library/pkg/upstreamsync/snapshot"
 
 	v1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
@@ -100,10 +99,10 @@ type Simulator interface {
 	RemovePodGroup(ctx context.Context, pg *schedulingv1beta1.PodGroup) error
 
 	// AddCompositePodGroup adds a composite pod group to the snapshot.
-	AddCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error
+	AddCompositePodGroup(ctx context.Context, cpg *schedulingv1beta1.CompositePodGroup) error
 
 	// RemoveCompositePodGroup removes a composite pod group from the snapshot.
-	RemoveCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error
+	RemoveCompositePodGroup(ctx context.Context, cpg *schedulingv1beta1.CompositePodGroup) error
 }
 
 type simulatorOptions struct {
@@ -236,6 +235,7 @@ func WithSharedDRAManager(m fwk.SharedDRAManager) Option {
 }
 
 // NewClusterState initializes a new runtime cluster state.
+// Objects of the ClusterSnapshot associated with a ClusterState will be in insertion order.
 // The opts are applied when its scheduling profiles are built; see WithSharedDRAManager.
 // It is not safe to call concurrently with other NewClusterState or NewClusterSnapshot calls.
 func (s *SchedulingSimulator) NewClusterState(ctx context.Context, opts ...Option) (*state.ClusterState, error) {
@@ -250,10 +250,7 @@ func (s *SchedulingSimulator) NewClusterState(ctx context.Context, opts ...Optio
 }
 
 // NewClusterSnapshot initializes a new snapshot with the provided pods, nodes, pod groups, and composite pod groups.
-// The snapshot does not list the nodes in a deterministic order: two calls with the same
-// arguments can list them differently, which can impact scheduling simulation results.
-// For deterministic order, use NewClusterState instead.
-// Objects of the ClusterSnapshot associated with a ClusterState will be in insertion order.
+// Nodes are initially listed in the order of the nodes slice.
 // The opts are applied when its scheduling profiles are built; see WithSharedDRAManager.
 // It is not safe to call concurrently with other NewClusterState or NewClusterSnapshot calls.
 func (s *SchedulingSimulator) NewClusterSnapshot(
@@ -261,10 +258,32 @@ func (s *SchedulingSimulator) NewClusterSnapshot(
 	pods []*v1.Pod,
 	nodes []*v1.Node,
 	podGroups []*schedulingv1beta1.PodGroup,
-	compositePodGroups []*schedulingv1alpha3.CompositePodGroup,
+	compositePodGroups []*schedulingv1beta1.CompositePodGroup,
 	opts ...Option,
 ) (Simulator, error) {
-	snap := cache.NewTestSnapshotWithCompositePodGroups(pods, nodes, podGroups, compositePodGroups)
+	if len(podGroups) > 0 && !utilfeature.DefaultFeatureGate.Enabled(features.GenericWorkload) {
+		return nil, fmt.Errorf("schedlib: generic workload feature gate is disabled")
+	}
+	if len(compositePodGroups) > 0 && !utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup) {
+		return nil, fmt.Errorf("schedlib: composite pod group feature gate is disabled")
+	}
+	snap := cache.NewSnapshot(pods, nodes)
+	for _, cpg := range compositePodGroups {
+		if cpg == nil {
+			return nil, fmt.Errorf("schedlib: composite pod group is nil")
+		}
+		if err := snap.AddGenericPodGroup(fwk.NewGenericCompositePodGroup(cpg)); err != nil {
+			return nil, fmt.Errorf("schedlib: adding composite pod group: %w", err)
+		}
+	}
+	for _, pg := range podGroups {
+		if pg == nil {
+			return nil, fmt.Errorf("schedlib: pod group is nil")
+		}
+		if err := snap.AddGenericPodGroup(fwk.NewGenericPodGroup(pg)); err != nil {
+			return nil, fmt.Errorf("schedlib: adding pod group: %w", err)
+		}
+	}
 	profiles, err := s.buildProfileMap(ctx, snap, opts...)
 	if err != nil {
 		return nil, err

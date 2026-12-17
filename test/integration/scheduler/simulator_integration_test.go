@@ -22,6 +22,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
+	"k8s.io/client-go/ktesting"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
@@ -33,12 +34,9 @@ import (
 
 func TestSimulatorIntegrationFlow(t *testing.T) {
 	testCtx := testutils.InitTestAPIServer(t, "simulator-test", nil)
-	if testCtx == nil {
-		t.Fatal("Expected testCtx to be non-nil")
-	}
-	ctx := testCtx.Ctx
+	ctx := testCtx
 	logger := klog.FromContext(ctx)
-	client := testCtx.ClientSet
+	client := testCtx.Client()
 
 	// 1. Create a node and an initial pod in the API server
 	node := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
@@ -50,10 +48,10 @@ func TestSimulatorIntegrationFlow(t *testing.T) {
 		t.Fatalf("failed to create node in API server: %v", err)
 	}
 
-	existingPod := st.MakePod().Name("existing-pod").Namespace(testCtx.NS.Name).UID("uid-existing-pod").Node("node1").Req(map[v1.ResourceName]string{
+	existingPod := st.MakePod().Name("existing-pod").Namespace(testCtx.Namespace()).UID("uid-existing-pod").Node("node1").Req(map[v1.ResourceName]string{
 		v1.ResourceCPU: "2",
 	}).Obj()
-	if _, err := client.CoreV1().Pods(testCtx.NS.Name).Create(ctx, existingPod, metav1.CreateOptions{}); err != nil {
+	if _, err := client.CoreV1().Pods(testCtx.Namespace()).Create(ctx, existingPod, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("failed to create existing pod in API server: %v", err)
 	}
 
@@ -63,7 +61,7 @@ func TestSimulatorIntegrationFlow(t *testing.T) {
 	// 3. Create the SchedulingSimulator
 	cfg := newKubeSchedulerConfig()
 
-	readonlyClient, err := simulator.NewReadonlyClient(testCtx.KubeConfig)
+	readonlyClient, err := simulator.NewReadonlyClient(testCtx.RESTConfig())
 	if err != nil {
 		t.Fatalf("NewReadonlyClient failed: %v", err)
 	}
@@ -92,7 +90,7 @@ func TestSimulatorIntegrationFlow(t *testing.T) {
 	}
 
 	// Simulate a pod requesting 4 CPU (2 existing + 4 new = 6 <= 10 CPU capacity)
-	simPod := st.MakePod().Name("sim-pod").Namespace(testCtx.NS.Name).UID("uid-sim-pod").Req(map[v1.ResourceName]string{
+	simPod := st.MakePod().Name("sim-pod").Namespace(testCtx.Namespace()).UID("uid-sim-pod").Req(map[v1.ResourceName]string{
 		v1.ResourceCPU: "4",
 	}).Obj()
 
@@ -123,7 +121,7 @@ func TestSimulatorIntegrationFlow(t *testing.T) {
 	}
 
 	// Now try simulating a pod that requires 6 CPU (2 existing + 4 scheduled + 6 = 12 > 10 capacity)
-	hugePod := st.MakePod().Name("huge-pod").Namespace(testCtx.NS.Name).UID("uid-huge-pod").Req(map[v1.ResourceName]string{
+	hugePod := st.MakePod().Name("huge-pod").Namespace(testCtx.Namespace()).UID("uid-huge-pod").Req(map[v1.ResourceName]string{
 		v1.ResourceCPU: "6",
 	}).Obj()
 
@@ -156,12 +154,12 @@ func TestSimulatorIntegrationFlow(t *testing.T) {
 func TestSimulatorIntegrationFlowWithAssumingPodsInCache(t *testing.T) {
 	testCtx := testutils.InitTestAPIServer(t, "simulator-test", nil)
 	cs := setupClusterStateWithExistingPod(t, testCtx)
-	ctx := testCtx.Ctx
+	ctx := testCtx
 	logger := klog.FromContext(ctx)
 	snap := cs.GetAssociatedSnapshot()
 
 	// 6. Simulate adding a pod requesting 4 CPU (2 existing + 4 new = 6 <= 10 CPU capacity)
-	simPod := st.MakePod().Name("sim-pod").Namespace(testCtx.NS.Name).UID("uid-sim-pod").Req(map[v1.ResourceName]string{
+	simPod := st.MakePod().Name("sim-pod").Namespace(testCtx.Namespace()).UID("uid-sim-pod").Req(map[v1.ResourceName]string{
 		v1.ResourceCPU: "4",
 	}).Obj()
 
@@ -195,7 +193,7 @@ func TestSimulatorIntegrationFlowWithAssumingPodsInCache(t *testing.T) {
 	snap = cs.GetAssociatedSnapshot()
 
 	// 9. Now try simulating a pod that requires 6 CPU (2 existing + 4 scheduled + 6 = 12 > 10 capacity)
-	hugePod := st.MakePod().Name("huge-pod").Namespace(testCtx.NS.Name).UID("uid-huge-pod").Req(map[v1.ResourceName]string{
+	hugePod := st.MakePod().Name("huge-pod").Namespace(testCtx.Namespace()).UID("uid-huge-pod").Req(map[v1.ResourceName]string{
 		v1.ResourceCPU: "6",
 	}).Obj()
 
@@ -247,9 +245,9 @@ func TestSimulatorIntegrationFlowWithAssumingPodsInCache(t *testing.T) {
 
 func TestSimulatorIntegrationFlowWithReservingFeasibleNode(t *testing.T) {
 	testCtx := testutils.InitTestAPIServer(t, "simulator-test", nil)
-	ctx := testCtx.Ctx
+	ctx := testCtx
 	logger := klog.FromContext(ctx)
-	client := testCtx.ClientSet
+	client := testCtx.Client()
 
 	// node1 has a single device, so only one pod claiming a device can be reserved on it.
 	deviceClass := &resourceapi.DeviceClass{ObjectMeta: metav1.ObjectMeta{Name: "test-class"}}
@@ -261,11 +259,11 @@ func TestSimulatorIntegrationFlowWithReservingFeasibleNode(t *testing.T) {
 		t.Fatalf("failed to create resource slice in API server: %v", err)
 	}
 	makePodWithClaim := func(podName string) *v1.Pod {
-		claim := st.MakeResourceClaim().Name(podName + "-claim").Namespace(testCtx.NS.Name).Request(deviceClass.Name).Obj()
-		if _, err := client.ResourceV1().ResourceClaims(testCtx.NS.Name).Create(ctx, claim, metav1.CreateOptions{}); err != nil {
+		claim := st.MakeResourceClaim().Name(podName + "-claim").Namespace(testCtx.Namespace()).Request(deviceClass.Name).Obj()
+		if _, err := client.ResourceV1().ResourceClaims(testCtx.Namespace()).Create(ctx, claim, metav1.CreateOptions{}); err != nil {
 			t.Fatalf("failed to create resource claim in API server: %v", err)
 		}
-		pod := st.MakePod().Name(podName).Namespace(testCtx.NS.Name).UID("uid-" + podName).
+		pod := st.MakePod().Name(podName).Namespace(testCtx.Namespace()).UID("uid-" + podName).
 			PodResourceClaims(v1.PodResourceClaim{Name: "device", ResourceClaimName: &claim.Name}).
 			Obj()
 		pod.Spec.Containers = []v1.Container{{
@@ -349,11 +347,11 @@ func TestSimulatorIntegrationFlowWithReservingFeasibleNode(t *testing.T) {
 // setupClusterStateWithExistingPod creates node1 with 10 CPU and a pod using 2 CPU on it, in the
 // API server of testCtx and in a new ClusterState, and syncs the snapshot. The opts enable
 // additional scheduler plugins.
-func setupClusterStateWithExistingPod(t *testing.T, testCtx *testutils.TestContext, opts ...configOpt) *state.ClusterState {
+func setupClusterStateWithExistingPod(t *testing.T, testCtx ktesting.TContext, opts ...configOpt) *state.ClusterState {
 	t.Helper()
-	ctx := testCtx.Ctx
+	ctx := testCtx
 	logger := klog.FromContext(ctx)
-	client := testCtx.ClientSet
+	client := testCtx.Client()
 
 	// 1. Create a node and an initial pod in the API server
 	node := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
@@ -365,10 +363,10 @@ func setupClusterStateWithExistingPod(t *testing.T, testCtx *testutils.TestConte
 		t.Fatalf("failed to create node in API server: %v", err)
 	}
 
-	existingPod := st.MakePod().Name("existing-pod").Namespace(testCtx.NS.Name).UID("uid-existing-pod").Node("node1").Req(map[v1.ResourceName]string{
+	existingPod := st.MakePod().Name("existing-pod").Namespace(testCtx.Namespace()).UID("uid-existing-pod").Node("node1").Req(map[v1.ResourceName]string{
 		v1.ResourceCPU: "2",
 	}).Obj()
-	if _, err := client.CoreV1().Pods(testCtx.NS.Name).Create(ctx, existingPod, metav1.CreateOptions{}); err != nil {
+	if _, err := client.CoreV1().Pods(testCtx.Namespace()).Create(ctx, existingPod, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("failed to create existing pod in API server: %v", err)
 	}
 
@@ -378,7 +376,7 @@ func setupClusterStateWithExistingPod(t *testing.T, testCtx *testutils.TestConte
 	// 3. Create the SchedulingSimulator
 	cfg := newKubeSchedulerConfig(opts...)
 
-	readonlyClient, err := simulator.NewReadonlyClient(testCtx.KubeConfig)
+	readonlyClient, err := simulator.NewReadonlyClient(testCtx.RESTConfig())
 	if err != nil {
 		t.Fatalf("NewReadonlyClient failed: %v", err)
 	}

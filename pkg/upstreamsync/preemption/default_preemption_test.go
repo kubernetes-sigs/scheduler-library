@@ -164,19 +164,20 @@ func TestDefaultPreemption_PodGroupPostFilter(t *testing.T) {
 			}
 
 			pgInfo := makePodGroupPreemptor(st.MakePodGroup().Name("pg").Obj(), nil)
-			schedulingFunc := func(ctx context.Context) (*fwk.PodGroupAssignments, *fwk.Status) {
+			schedulingFunc := func(ctx context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
 				return nil, fwk.NewStatus(fwk.Success)
 			}
 
 			metricLabel := tt.expectedStatus.Code().String()
-			beforeMetric, err := testutil.GetCounterMetricValue(metrics.WorkloadPreemptionAttempts.WithLabelValues(metricLabel))
+			entityTypeLabel := metrics.EntityTypeToLabel(pgInfo.GetType())
+			beforeMetric, err := testutil.GetCounterMetricValue(metrics.WorkloadPreemptionAttempts.WithLabelValues(entityTypeLabel, metricLabel))
 			if err != nil {
 				t.Fatalf("Failed to read WorkloadPreemptionAttempts metric: %v", err)
 			}
 
 			gotResult, gotStatus := dp.PodGroupPostFilter(ctx, framework.NewCycleState(), pgInfo, schedulingFunc)
 
-			afterMetric, err := testutil.GetCounterMetricValue(metrics.WorkloadPreemptionAttempts.WithLabelValues(metricLabel))
+			afterMetric, err := testutil.GetCounterMetricValue(metrics.WorkloadPreemptionAttempts.WithLabelValues(entityTypeLabel, metricLabel))
 			if err != nil {
 				t.Fatalf("Failed to read WorkloadPreemptionAttempts metric: %v", err)
 			}

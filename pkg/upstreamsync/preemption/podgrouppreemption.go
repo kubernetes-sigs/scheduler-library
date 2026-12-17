@@ -47,10 +47,10 @@ func NewPodGroupEvaluator(fh Handle) *PodGroupEvaluator {
 }
 
 // evaluate determines the victims for preemption, without actuation.
-func (ev *PodGroupEvaluator) evaluate(ctx context.Context, potentialVictims []PreemptionVictim, podGroupSchedulingFunc fwk.PodGroupSchedulingFunc) (res *selectVictimsResult, status *fwk.Status) {
+func (ev *PodGroupEvaluator) evaluate(ctx context.Context, preemptorType fwk.EntityKeyType, potentialVictims []PreemptionVictim, podGroupSchedulingFunc fwk.PodGroupSchedulingFunc) (res *selectVictimsResult, status *fwk.Status) {
 	startTime := time.Now()
 	defer func() {
-		metrics.PreemptionEvaluationDuration.WithLabelValues("podgroup", status.Code().String()).Observe(metrics.SinceInSeconds(startTime))
+		metrics.PreemptionEvaluationDuration.WithLabelValues(metrics.EntityTypeToLabel(preemptorType), status.Code().String(), metrics.OperationInitialPlacement).Observe(metrics.SinceInSeconds(startTime))
 	}()
 
 	return ev.selectVictimsOnDomain(ctx, potentialVictims, podGroupSchedulingFunc)
@@ -69,7 +69,7 @@ func (ev *PodGroupEvaluator) evaluate(ctx context.Context, potentialVictims []Pr
 // The caller is expected to backup the NodeInfo before calling this function
 // And rollback the state to the backup after function is finished.
 func (ev *PodGroupEvaluator) Preempt(ctx context.Context, pgInfo fwk.PodGroupInfo, podGroupSchedulingFunc fwk.PodGroupSchedulingFunc) (*fwk.PodGroupPostFilterResult, *fwk.Status) {
-	preemptionManager := ev.Handle.PreemptionManager()
+	preemptionManager := ev.Handle.SimPreemptionManager()
 
 	if preemptionManager.Executor().IsPodGroupWaitingForVictims(pgInfo) {
 		return &fwk.PodGroupPostFilterResult{NominatingInfos: buildCurrentNominatingInfos(pgInfo)}, fwk.NewStatus(fwk.Success, "ongoing preemption on nominated nodes")
@@ -84,7 +84,7 @@ func (ev *PodGroupEvaluator) Preempt(ctx context.Context, pgInfo fwk.PodGroupInf
 		return nil, fwk.NewStatus(fwk.Unschedulable, "No preemption victims found for incoming preemptor")
 	}
 
-	res, status := ev.evaluate(ctx, victims, podGroupSchedulingFunc)
+	res, status := ev.evaluate(ctx, pgInfo.GetType(), victims, podGroupSchedulingFunc)
 	if !status.IsSuccess() {
 		return nil, status
 	}
@@ -185,7 +185,7 @@ func (ev *PodGroupEvaluator) selectVictimsOnDomain(
 	}
 
 	// If the scheduling failed after removing all potential victims, return the status.
-	podGroupAssignments, status := podGroupSchedulingFunc(ctx)
+	podGroupAssignments, status := podGroupSchedulingFunc(ctx, ev.Handle.NewPodGroupCycleState())
 	if !status.IsSuccess() {
 		return nil, status
 	}
@@ -200,7 +200,7 @@ func (ev *PodGroupEvaluator) selectVictimsOnDomain(
 			validAssignment = append(validAssignment, assignment)
 		}
 	}
-	reprieveFilter := ev.Handle.PreemptionManager().NewReprieveFilter(ctx, potentialVictims)
+	reprieveFilter := ev.Handle.SimPreemptionManager().NewReprieveFilter(ctx, potentialVictims)
 	if reprieveFilter == nil {
 		return nil, fwk.NewStatus(fwk.Error, "got nil reprieve filter")
 	}
@@ -324,7 +324,7 @@ func toPodNames(pods []fwk.PodInfo) string {
 // currently set NNN for the preemptor pods
 func buildCurrentNominatingInfos(preemptor fwk.PodGroupInfo) map[types.NamespacedName]*fwk.NominatingInfo {
 	n := make(map[types.NamespacedName]*fwk.NominatingInfo)
-	for _, pod := range preemptor.GetUnscheduledPods() {
+	for _, pod := range preemptor.GetAllUnscheduledPods() {
 		podKey := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
 		n[podKey] = &fwk.NominatingInfo{
 			NominatingMode:    fwk.ModeOverride,
