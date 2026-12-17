@@ -25,10 +25,13 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/features"
 	schedulerapi "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	internalcache "k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
@@ -257,7 +260,7 @@ func TestNumNodesToFind(t *testing.T) {
 			if tt.firstFit {
 				algorithmOpts = append(algorithmOpts, WithFirstFit())
 			}
-			sched := NewScheduler(snap, 0, 0, nil, algorithmOpts...)
+			sched := NewScheduler(snap, 0, nil, algorithmOpts...)
 			if got := sched.numNodesToFind(fwkInst, tt.numAllNodes); got != tt.wantNumNodes {
 				t.Errorf("numNodesToFind() = %d, want %d", got, tt.wantNumNodes)
 			}
@@ -322,7 +325,7 @@ func TestFindNodesThatPassFilters(t *testing.T) {
 			diagnosis := framework.Diagnosis{
 				NodeToStatus: framework.NewDefaultNodeToStatus(),
 			}
-			sched := NewScheduler(snap, 0, 0, nil)
+			sched := NewScheduler(snap, 0, nil)
 
 			feasible, err := sched.findNodesThatPassFilters(ctx, fwkInst, state, pod, &diagnosis, allNodeInfos, numNodesToFind)
 			if err != nil {
@@ -508,7 +511,7 @@ func TestSchedulePodFeasibleNodes(t *testing.T) {
 				t.Fatalf("NewPodInfo failed: %v", err)
 			}
 			pendingPod := &PendingPod{PodInfo: podInfo, CycleState: framework.NewCycleState()}
-			sched := NewScheduler(snap, 0, 0, nil, tt.opts...)
+			sched := NewScheduler(snap, 0, nil, tt.opts...)
 
 			var gotFeasibleNodes int
 			var gotSuggestedHost string
@@ -589,7 +592,7 @@ func TestFindNodesThatFitPodWithoutCandidateNodes(t *testing.T) {
 				t.Fatalf("NewPodInfo failed: %v", err)
 			}
 			pendingPod := &PendingPod{PodInfo: podInfo, CycleState: framework.NewCycleState()}
-			sched := NewScheduler(snap, 0, 0, nil, tc.opts...)
+			sched := NewScheduler(snap, 0, nil, tc.opts...)
 			if tc.findAll {
 				feasible, _, err := sched.FindAllNodesThatFitPod(ctx, fwkInst, pendingPod)
 				if err != nil {
@@ -609,7 +612,7 @@ func TestFindNodesThatFitPodWithoutCandidateNodes(t *testing.T) {
 
 	t.Run("findNodesThatPassFilters without nodes", func(t *testing.T) {
 		diagnosis := framework.Diagnosis{NodeToStatus: framework.NewDefaultNodeToStatus()}
-		feasible, err := NewScheduler(snap, 0, 0, nil).findNodesThatPassFilters(ctx, fwkInst, framework.NewCycleState(), pod, &diagnosis, nil, 1)
+		feasible, err := NewScheduler(snap, 0, nil).findNodesThatPassFilters(ctx, fwkInst, framework.NewCycleState(), pod, &diagnosis, nil, 1)
 		if err != nil {
 			t.Fatalf("findNodesThatPassFilters failed: %v", err)
 		}
@@ -617,4 +620,181 @@ func TestFindNodesThatFitPodWithoutCandidateNodes(t *testing.T) {
 			t.Errorf("findNodesThatPassFilters returned %d nodes, want none", len(feasible))
 		}
 	})
+}
+
+func TestOpportunisticBatchingEnabled(t *testing.T) {
+	withCycles := WithCurrentCycleProvider(func() int64 { return 0 })
+	tests := []struct {
+		name     string
+		gate     bool
+		opts     []AlgorithmOption
+		disabled bool
+		want     bool
+	}{
+		{name: "feature gate and cycle provider", gate: true, opts: []AlgorithmOption{withCycles}, want: true},
+		{name: "no cycle provider", gate: true},
+		{name: "feature gate off", opts: []AlgorithmOption{withCycles}},
+		{name: "disabled on the Scheduler", gate: true, opts: []AlgorithmOption{withCycles}, disabled: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.OpportunisticBatching, tc.gate)
+			sched := NewScheduler(nil, 0, nil, tc.opts...)
+			sched.SetBatchingDisabled(tc.disabled)
+			if got := sched.opportunisticBatchingEnabled(); got != tc.want {
+				t.Errorf("opportunisticBatchingEnabled() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+// fakeSignPlugin lets every node pass Filter and counts the pods it signs.
+type fakeSignPlugin struct {
+	signed atomic.Int32
+}
+
+var (
+	_ fwk.FilterPlugin = &fakeSignPlugin{}
+	_ fwk.SignPlugin   = &fakeSignPlugin{}
+)
+
+func (p *fakeSignPlugin) Name() string { return "FakeSign" }
+
+func (p *fakeSignPlugin) Filter(context.Context, fwk.CycleState, *v1.Pod, fwk.NodeInfo) *fwk.Status {
+	return nil
+}
+
+func (p *fakeSignPlugin) SignPod(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	p.signed.Add(1)
+	return nil, nil
+}
+
+func TestSignPod(t *testing.T) {
+	InitMetricsOnce()
+	pod := st.MakePod().Name("pod").Obj()
+	tests := []struct {
+		name       string
+		opts       []AlgorithmOption
+		profiles   []string
+		wantSig    bool
+		wantSigned int32
+	}{
+		{
+			name:     "no signature without a cycle provider",
+			profiles: []string{"a"},
+		},
+		{
+			name:       "signs a pod again for another profile",
+			opts:       []AlgorithmOption{WithCurrentCycleProvider(func() int64 { return 0 })},
+			profiles:   []string{"a", "b"},
+			wantSig:    true,
+			wantSigned: 2,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.OpportunisticBatching, true)
+			signer := &fakeSignPlugin{}
+			newFramework := func(profile string) framework.Framework {
+				t.Helper()
+				fwkInst, err := tf.NewFramework(t.Context(), []tf.RegisterPluginFunc{
+					tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+					tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+					tf.RegisterFilterPlugin(signer.Name(), func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) {
+						return signer, nil
+					}),
+				}, profile)
+				if err != nil {
+					t.Fatalf("Failed to create framework: %v", err)
+				}
+				return fwkInst
+			}
+			sched := NewScheduler(nil, 0, nil, tc.opts...)
+			for _, profile := range tc.profiles {
+				if sig := sched.SignPod(t.Context(), newFramework(profile), pod); (sig != nil) != tc.wantSig {
+					t.Errorf("SignPod(%s, %s) = %q, want a signature: %t", profile, pod.Name, sig, tc.wantSig)
+				}
+			}
+			if got := signer.signed.Load(); got != tc.wantSigned {
+				t.Errorf("Pods signed by the plugin = %d, want %d", got, tc.wantSigned)
+			}
+		})
+	}
+}
+
+// fakeReservePlugin returns status from Reserve.
+type fakeReservePlugin struct {
+	status *fwk.Status
+}
+
+var _ fwk.ReservePlugin = &fakeReservePlugin{}
+
+func (p *fakeReservePlugin) Name() string { return "FakeReserve" }
+
+func (p *fakeReservePlugin) Reserve(context.Context, fwk.CycleState, *v1.Pod, string) *fwk.Status {
+	return p.status
+}
+
+func (p *fakeReservePlugin) Unreserve(context.Context, fwk.CycleState, *v1.Pod, string) {}
+
+func TestBatchCycleInvalidator(t *testing.T) {
+	InitMetricsOnce()
+	schedulePod := func(ctx context.Context, sched *Scheduler, fwkInst framework.Framework, podInfo *framework.PodInfo) func() {
+		_, revert := sched.SchedulePod(ctx, fwkInst, &PendingPod{PodInfo: podInfo, CycleState: framework.NewCycleState()})
+		return revert
+	}
+	tests := []struct {
+		name             string
+		reserveStatus    *fwk.Status
+		assumePod        func(ctx context.Context, sched *Scheduler, fwkInst framework.Framework, podInfo *framework.PodInfo) (revert func())
+		wantStillAssumed bool
+	}{
+		{name: "scheduled pod undone", assumePod: schedulePod, wantStillAssumed: true},
+		{name: "rejected by a Reserve plugin", reserveStatus: fwk.NewStatus(fwk.Unschedulable, "rejected"), assumePod: schedulePod},
+		{
+			name: "winning placement undone",
+			assumePod: func(ctx context.Context, sched *Scheduler, fwkInst framework.Framework, podInfo *framework.PodInfo) func() {
+				_, revert := sched.assumeAndReserveWithRevert(ctx, framework.NewCycleState(), fwkInst, podInfo, ScheduleResult{SuggestedHost: "node-0"})
+				return revert
+			},
+			wantStillAssumed: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			snap := internalcache.NewSnapshot(nil, []*v1.Node{st.MakeNode().Name("node-0").Obj()})
+			reserve := &fakeReservePlugin{status: tc.reserveStatus}
+			fwkInst, err := tf.NewFramework(ctx, []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				tf.RegisterReservePlugin(reserve.Name(), func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) {
+					return reserve, nil
+				}),
+			}, v1.DefaultSchedulerName, frameworkruntime.WithSnapshotSharedLister(snap))
+			if err != nil {
+				t.Fatalf("Failed to create framework: %v", err)
+			}
+			podInfo, err := framework.NewPodInfo(st.MakePod().Name("pod").Namespace("default").UID("pod").Obj())
+			if err != nil {
+				t.Fatalf("NewPodInfo failed: %v", err)
+			}
+			invalidations := 0
+			sched := NewScheduler(snap, 0, nil, WithBatchCycleInvalidator(func() { invalidations++ }))
+
+			revert := tc.assumePod(ctx, sched, fwkInst, podInfo)
+			if stillAssumed := revert != nil; stillAssumed != tc.wantStillAssumed {
+				t.Fatalf("Pod still assumed = %t, want %t", stillAssumed, tc.wantStillAssumed)
+			}
+			if revert != nil {
+				if invalidations != 0 {
+					t.Errorf("Invalidated the batch cycle %d times while placing the pod, want 0", invalidations)
+				}
+				revert()
+			}
+			if invalidations != 1 {
+				t.Errorf("Invalidated the batch cycle %d times, want once for the forgotten pod", invalidations)
+			}
+		})
+	}
 }

@@ -98,7 +98,7 @@ func (s *ClusterState) AssumeAndReserve(ctx context.Context, pod *v1.Pod, cycleS
 		return fmt.Errorf("failed to get framework for pod: %w", err)
 	}
 
-	sched := upstreamsync.NewScheduler(s.snapshotData, 0, 0, s.Cache)
+	sched := upstreamsync.NewScheduler(s.snapshotData, 0, s.Cache)
 
 	podInfo, err := framework.NewPodInfo(pod)
 	if err != nil {
@@ -152,7 +152,7 @@ func (s *ClusterState) UnreserveAndForget(ctx context.Context, pod *v1.Pod) erro
 	if !ok {
 		return fmt.Errorf("invalid cycle state type for pod: %q", pod.Name)
 	}
-	sched := upstreamsync.NewScheduler(s.snapshotData, 0, 0, s.Cache)
+	sched := upstreamsync.NewScheduler(s.snapshotData, 0, s.Cache)
 	err = sched.UnreserveAndForgetFromCache(ctx, cycleState, schedFramework, podInfo, nodeName)
 	if err != nil {
 		return err
