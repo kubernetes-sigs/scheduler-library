@@ -4576,3 +4576,437 @@ func TestScheduleWorkloadPreservesVictimInstances(t *testing.T) {
 		t.Errorf("ScheduleWorkload() PreemptionVictims = %v, want exact instances %v", result.PreemptionVictims, wantVictims)
 	}
 }
+
+type fakeGroupRejectPlacementPlugin struct {
+	rejectGroup string
+	reason      string
+}
+
+var _ fwk.PlacementGeneratePlugin = (*fakeGroupRejectPlacementPlugin)(nil)
+
+func (p *fakeGroupRejectPlacementPlugin) Name() string {
+	return "FakeGroupRejectPlacement"
+}
+
+func (p *fakeGroupRejectPlacementPlugin) GeneratePlacements(_ context.Context, _ fwk.PodGroupCycleState, podGroup fwk.PodGroupInfo, parentPlacement *fwk.Placement) (*fwk.GeneratePlacementsResult, *fwk.Status) {
+	if p.rejectGroup != "" && podGroup.GetName() == p.rejectGroup {
+		return nil, fwk.NewStatus(fwk.Unschedulable, p.reason)
+	}
+	return &fwk.GeneratePlacementsResult{Placements: []*fwk.Placement{parentPlacement}}, nil
+}
+
+func TestScheduleWorkload_GroupResult(t *testing.T) {
+	node := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "16",
+		v1.ResourceMemory: "16Gi",
+		v1.ResourcePods:   "20",
+	}).Obj()
+	smallNode := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "4",
+		v1.ResourceMemory: "4Gi",
+		v1.ResourcePods:   "20",
+	}).Obj()
+
+	const superpodReason = "no single superpod has enough free slots (needed 2)"
+	const pluginName = "FakeGroupRejectPlacement"
+	rootKey := fwk.CompositePodGroupKey("default", "root-cpg")
+	midKey := fwk.CompositePodGroupKey("default", "mid-cpg")
+	gangPGKey := fwk.PodGroupKey("default", "gang-pg")
+	wantLeafGangStatus := fwk.NewStatus(fwk.Unschedulable, "0/1 placements are available, first placement status: scheduling policy's minimum threshold (3) cannot be satisfied: 1 scheduled, 1 unschedulable, 1 not-evaluated")
+	wantPreemptGangStatus := fwk.NewStatus(fwk.Unschedulable, "0/1 placements are available, first placement status: scheduling policy's minimum threshold (2) cannot be satisfied: 0 scheduled, 1 unschedulable, 1 not-evaluated")
+
+	statusCmpOpt := cmp.Transformer("Status", func(s *fwk.Status) struct {
+		Code    fwk.Code
+		Plugin  string
+		Message string
+	} {
+		if s == nil {
+			return struct {
+				Code    fwk.Code
+				Plugin  string
+				Message string
+			}{Code: fwk.Success}
+		}
+		return struct {
+			Code    fwk.Code
+			Plugin  string
+			Message string
+		}{Code: s.Code(), Plugin: s.Plugin(), Message: s.Message()}
+	})
+	podNameOpt := cmp.Transformer("PodName", func(p *v1.Pod) string {
+		if p == nil {
+			return ""
+		}
+		return p.Name
+	})
+
+	driverPod := testutils.MakePod("driver", "driver-pg", "1")
+	p1 := testutils.MakePod("p1", "gang-pg", "3")
+	p2 := testutils.MakePod("p2", "gang-pg", "3")
+	p3 := testutils.MakePod("p3", "gang-pg", "3")
+	preemptP1 := testutils.MakePod("p1", "gang-pg", "2")
+	preemptP2 := testutils.MakePod("p2", "gang-pg", "2")
+	committedPod := st.MakePod().Name("committed").Namespace("default").UID("committed").Node("node1").Req(map[v1.ResourceName]string{v1.ResourceCPU: "3"}).Obj()
+	victim := st.MakePod().Name("victim").Namespace("default").UID("victim").Node("node1").Req(map[v1.ResourceName]string{v1.ResourceCPU: "3"}).Obj()
+	succP1 := testutils.MakePod("p1", "leaf-pg1", "2")
+	succP2 := testutils.MakePod("p2", "leaf-pg2", "2")
+
+	tests := []struct {
+		name                     string
+		node                     *v1.Node
+		existingPods             []*v1.Pod
+		cpgs                     []*schedulingv1beta1.CompositePodGroup
+		pgs                      []*schedulingv1beta1.PodGroup
+		pods                     []*v1.Pod
+		rejectGroup              string
+		committedVictims         []PreemptionVictim
+		victims                  []PreemptionVictim
+		wantWaitingForPreemption bool
+		wantGroupResult          *GroupSchedulingResult
+		wantPodFailedAncestors   map[string]*fwk.EntityKey
+	}{
+		{
+			name:        "2-level CPG failure records root status and skipped leaves without children",
+			node:        node,
+			cpgs:        []*schedulingv1beta1.CompositePodGroup{testutils.MakeGangCompositePodGroup("root-cpg", "", 2)},
+			pgs:         []*schedulingv1beta1.PodGroup{testutils.MakeGangPodGroup("leaf-pg1", "root-cpg", 1), testutils.MakeGangPodGroup("leaf-pg2", "root-cpg", 1)},
+			pods:        []*v1.Pod{testutils.MakePod("p1", "leaf-pg1", "2"), testutils.MakePod("p2", "leaf-pg2", "2")},
+			rejectGroup: "root-cpg",
+			wantGroupResult: &GroupSchedulingResult{
+				Key:     rootKey,
+				Outcome: SchedulingOutcomeUnschedulable,
+				Status:  fwk.NewStatus(fwk.Unschedulable, superpodReason).WithPlugin(pluginName),
+				Children: []GroupSchedulingResult{
+					{
+						Key:            fwk.PodGroupKey("default", "leaf-pg1"),
+						Outcome:        SchedulingOutcomeSkipped,
+						Status:         fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable`),
+						FailedAncestor: &rootKey,
+					},
+					{
+						Key:            fwk.PodGroupKey("default", "leaf-pg2"),
+						Outcome:        SchedulingOutcomeSkipped,
+						Status:         fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable`),
+						FailedAncestor: &rootKey,
+					},
+				},
+			},
+			wantPodFailedAncestors: map[string]*fwk.EntityKey{"p1": &rootKey, "p2": &rootKey},
+		},
+		{
+			name: "3-level CPG root failure omits skipped mid-cpg children and points grandchild pods to root",
+			node: node,
+			cpgs: []*schedulingv1beta1.CompositePodGroup{
+				testutils.MakeGangCompositePodGroup("root-cpg", "", 2),
+				testutils.MakeGangCompositePodGroup("mid-cpg", "root-cpg", 2),
+			},
+			pgs: []*schedulingv1beta1.PodGroup{
+				testutils.MakeGangPodGroup("driver-pg", "root-cpg", 1),
+				testutils.MakeGangPodGroup("leaf-pg1", "mid-cpg", 1),
+				testutils.MakeGangPodGroup("leaf-pg2", "mid-cpg", 1),
+			},
+			pods: []*v1.Pod{
+				testutils.MakePod("driver", "driver-pg", "1"),
+				testutils.MakePod("w1", "leaf-pg1", "2"),
+				testutils.MakePod("w2", "leaf-pg2", "2"),
+			},
+			rejectGroup: "root-cpg",
+			wantGroupResult: &GroupSchedulingResult{
+				Key:     rootKey,
+				Outcome: SchedulingOutcomeUnschedulable,
+				Status:  fwk.NewStatus(fwk.Unschedulable, superpodReason).WithPlugin(pluginName),
+				Children: []GroupSchedulingResult{
+					{
+						Key:            fwk.PodGroupKey("default", "driver-pg"),
+						Outcome:        SchedulingOutcomeSkipped,
+						Status:         fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable`),
+						FailedAncestor: &rootKey,
+					},
+					{
+						Key:            midKey,
+						Outcome:        SchedulingOutcomeSkipped,
+						Status:         fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable`),
+						FailedAncestor: &rootKey,
+					},
+				},
+			},
+			wantPodFailedAncestors: map[string]*fwk.EntityKey{"driver": &rootKey, "w1": &rootKey, "w2": &rootKey},
+		},
+		{
+			name: "3-level CPG failure distinguishes tentatively scheduled, unschedulable, and skipped entities",
+			node: node,
+			cpgs: []*schedulingv1beta1.CompositePodGroup{
+				testutils.MakeGangCompositePodGroup("root-cpg", "", 2),
+				testutils.MakeGangCompositePodGroup("mid-cpg", "root-cpg", 2),
+			},
+			pgs: []*schedulingv1beta1.PodGroup{
+				testutils.MakeGangPodGroup("driver-pg", "root-cpg", 1),
+				testutils.MakeGangPodGroup("leaf-pg1", "mid-cpg", 1),
+				testutils.MakeGangPodGroup("leaf-pg2", "mid-cpg", 1),
+			},
+			pods: []*v1.Pod{
+				driverPod,
+				testutils.MakePod("w1", "leaf-pg1", "2"),
+				testutils.MakePod("w2", "leaf-pg2", "2"),
+			},
+			rejectGroup: "mid-cpg",
+			wantGroupResult: &GroupSchedulingResult{
+				Key:     rootKey,
+				Outcome: SchedulingOutcomeUnschedulable,
+				Status:  fwk.NewStatus(fwk.Unschedulable, "0/1 placements are available, first placement status: scheduling policy's minimum threshold (2) cannot be satisfied: 1 scheduled, 1 unschedulable, 0 not-evaluated"),
+				Children: []GroupSchedulingResult{
+					{
+						Key:            fwk.PodGroupKey("default", "driver-pg"),
+						Outcome:        SchedulingOutcomeTentativelyScheduled,
+						Status:         fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable`),
+						FailedAncestor: &rootKey,
+						Pods: []PodSchedulingResult{
+							{
+								Pod:            driverPod,
+								Outcome:        SchedulingOutcomeTentativelyScheduled,
+								Status:         fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable`),
+								FailedAncestor: &rootKey,
+							},
+						},
+					},
+					{
+						Key:     midKey,
+						Outcome: SchedulingOutcomeUnschedulable,
+						Status:  fwk.NewStatus(fwk.Unschedulable, superpodReason).WithPlugin(pluginName),
+						Children: []GroupSchedulingResult{
+							{
+								Key:            fwk.PodGroupKey("default", "leaf-pg1"),
+								Outcome:        SchedulingOutcomeSkipped,
+								Status:         fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "mid-cpg" is unschedulable`),
+								FailedAncestor: &midKey,
+							},
+							{
+								Key:            fwk.PodGroupKey("default", "leaf-pg2"),
+								Outcome:        SchedulingOutcomeSkipped,
+								Status:         fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "mid-cpg" is unschedulable`),
+								FailedAncestor: &midKey,
+							},
+						},
+					},
+				},
+			},
+			wantPodFailedAncestors: map[string]*fwk.EntityKey{"driver": &rootKey, "w1": &midKey, "w2": &midKey},
+		},
+		{
+			name: "leaf PodGroup failure distinguishes tentatively scheduled, unschedulable, and skipped pods",
+			node: smallNode,
+			pgs:  []*schedulingv1beta1.PodGroup{testutils.MakeGangPodGroup("gang-pg", "", 3)},
+			pods: []*v1.Pod{p1, p2, p3},
+			wantGroupResult: &GroupSchedulingResult{
+				Key:     gangPGKey,
+				Outcome: SchedulingOutcomeUnschedulable,
+				Status:  wantLeafGangStatus,
+				Pods: []PodSchedulingResult{
+					{Pod: p1, Outcome: SchedulingOutcomeTentativelyScheduled, Status: wantLeafGangStatus, FailedAncestor: &gangPGKey},
+					{Pod: p2, Outcome: SchedulingOutcomeUnschedulable, Status: fwk.NewStatus(fwk.Unschedulable, "0/1 nodes are available: 1 Insufficient cpu.")},
+					{Pod: p3, Outcome: SchedulingOutcomeSkipped, Status: wantLeafGangStatus, FailedAncestor: &gangPGKey},
+				},
+			},
+			wantPodFailedAncestors: map[string]*fwk.EntityKey{"p1": &gangPGKey, "p2": nil, "p3": &gangPGKey},
+		},
+		{
+			name:                     "Pass 2 (CommittedVictims) success preserves Pass 1 GroupResult",
+			node:                     smallNode,
+			pgs:                      []*schedulingv1beta1.PodGroup{testutils.MakeGangPodGroup("gang-pg", "", 2)},
+			pods:                     []*v1.Pod{preemptP1, preemptP2},
+			committedVictims:         []PreemptionVictim{&testVictim{name: "c", pods: []*v1.Pod{committedPod}}},
+			wantWaitingForPreemption: true,
+			wantGroupResult: &GroupSchedulingResult{
+				Key:     gangPGKey,
+				Outcome: SchedulingOutcomeUnschedulable,
+				Status:  wantPreemptGangStatus,
+				Pods: []PodSchedulingResult{
+					{Pod: preemptP1, Outcome: SchedulingOutcomeUnschedulable, Status: fwk.NewStatus(fwk.Unschedulable, "0/1 nodes are available: 1 node is occupied by a committed victim.")},
+					{Pod: preemptP2, Outcome: SchedulingOutcomeSkipped, Status: wantPreemptGangStatus, FailedAncestor: &gangPGKey},
+				},
+			},
+			wantPodFailedAncestors: map[string]*fwk.EntityKey{"p1": nil, "p2": nil},
+		},
+		{
+			name:                     "Pass 3 preemption success preserves pre-preemption GroupResult",
+			node:                     smallNode,
+			existingPods:             []*v1.Pod{victim},
+			pgs:                      []*schedulingv1beta1.PodGroup{testutils.MakeGangPodGroup("gang-pg", "", 2)},
+			pods:                     []*v1.Pod{preemptP1, preemptP2},
+			victims:                  []PreemptionVictim{&testVictim{name: "v1", pods: []*v1.Pod{victim}}},
+			wantWaitingForPreemption: true,
+			wantGroupResult: &GroupSchedulingResult{
+				Key:     gangPGKey,
+				Outcome: SchedulingOutcomeUnschedulable,
+				Status:  wantPreemptGangStatus,
+				Pods: []PodSchedulingResult{
+					{Pod: preemptP1, Outcome: SchedulingOutcomeUnschedulable, Status: fwk.NewStatus(fwk.Unschedulable, "0/1 nodes are available: 1 Insufficient cpu.")},
+					{Pod: preemptP2, Outcome: SchedulingOutcomeSkipped, Status: wantPreemptGangStatus, FailedAncestor: &gangPGKey},
+				},
+			},
+			wantPodFailedAncestors: map[string]*fwk.EntityKey{"p1": nil, "p2": nil},
+		},
+		{
+			name: "Pass 1 success populates GroupResult with Scheduled outcomes",
+			node: node,
+			cpgs: []*schedulingv1beta1.CompositePodGroup{testutils.MakeGangCompositePodGroup("root-cpg", "", 2)},
+			pgs:  []*schedulingv1beta1.PodGroup{testutils.MakeGangPodGroup("leaf-pg1", "root-cpg", 1), testutils.MakeGangPodGroup("leaf-pg2", "root-cpg", 1)},
+			pods: []*v1.Pod{succP1, succP2},
+			wantGroupResult: &GroupSchedulingResult{
+				Key:     rootKey,
+				Outcome: SchedulingOutcomeScheduled,
+				Children: []GroupSchedulingResult{
+					{
+						Key:     fwk.PodGroupKey("default", "leaf-pg1"),
+						Outcome: SchedulingOutcomeScheduled,
+						Pods:    []PodSchedulingResult{{Pod: succP1, Outcome: SchedulingOutcomeScheduled}},
+					},
+					{
+						Key:     fwk.PodGroupKey("default", "leaf-pg2"),
+						Outcome: SchedulingOutcomeScheduled,
+						Pods:    []PodSchedulingResult{{Pod: succP2, Outcome: SchedulingOutcomeScheduled}},
+					},
+				},
+			},
+			wantPodFailedAncestors: map[string]*fwk.EntityKey{"p1": nil, "p2": nil},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			var setupOpts []ft.SnapshotTestOption
+			if tt.rejectGroup != "" {
+				plugin := &fakeGroupRejectPlacementPlugin{rejectGroup: tt.rejectGroup, reason: superpodReason}
+				setupOpts = append(setupOpts,
+					ft.WithProfileModifier(func(prof *schedulerapi.KubeSchedulerProfile) {
+						prof.Plugins.PlacementGenerate.Enabled = []schedulerapi.Plugin{{Name: plugin.Name()}}
+					}),
+					ft.WithOutOfTreeRegistry(frameworkruntime.Registry{
+						plugin.Name(): func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+							return plugin, nil
+						},
+					}),
+				)
+			}
+			profileMap, snap, err := ft.SetupSnapshotTestWithPodGroups(ctx, t, tt.existingPods, []*v1.Node{tt.node}, tt.pgs, tt.cpgs, setupOpts...)
+			if err != nil {
+				t.Fatalf("SetupSnapshotTestWithPodGroups failed: %v", err)
+			}
+
+			opts := NewScheduleWorkloadOptions(true)
+			opts.CommittedVictims = tt.committedVictims
+			if len(tt.victims) > 0 {
+				opts.PotentialVictims = slices.Values(tt.victims)
+			}
+			res := New(snap, profileMap, 0).ScheduleWorkload(ctx, tt.pods, opts)
+			if res.WaitingForPreemption != tt.wantWaitingForPreemption {
+				t.Errorf("WaitingForPreemption = %v, want %v (status: %v)", res.WaitingForPreemption, tt.wantWaitingForPreemption, res.Status)
+			}
+			if diff := cmp.Diff(tt.wantGroupResult, res.GroupResult, statusCmpOpt, podNameOpt); diff != "" {
+				t.Errorf("GroupResult mismatch (-want +got):\n%s", diff)
+			}
+			gotPodFailedAncestors := make(map[string]*fwk.EntityKey, len(res.PodResults))
+			for _, pr := range res.PodResults {
+				gotPodFailedAncestors[pr.Pod.Name] = pr.FailedAncestor
+			}
+			if diff := cmp.Diff(tt.wantPodFailedAncestors, gotPodFailedAncestors); diff != "" {
+				t.Errorf("PodResults FailedAncestor mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestGroupSchedulingResult_Find(t *testing.T) {
+	root := fwk.CompositePodGroupKey("default", "root")
+	mid := fwk.CompositePodGroupKey("default", "mid")
+	leaf := fwk.PodGroupKey("default", "leaf")
+	other := fwk.PodGroupKey("default", "other")
+	tree := &GroupSchedulingResult{
+		Key: root,
+		Children: []GroupSchedulingResult{
+			{Key: other},
+			{
+				Key: mid,
+				Children: []GroupSchedulingResult{
+					{Key: leaf, Outcome: SchedulingOutcomeSkipped},
+				},
+			},
+		},
+	}
+
+	if got := tree.Find(root); got != tree {
+		t.Errorf("Find(root) = %p, want %p", got, tree)
+	}
+	if got := tree.Find(leaf); got != &tree.Children[1].Children[0] {
+		t.Errorf("Find(leaf) = %p, want %p", got, &tree.Children[1].Children[0])
+	}
+	if got := tree.Find(fwk.PodGroupKey("default", "missing")); got != nil {
+		t.Errorf("Find(missing) = %+v, want nil", got)
+	}
+	// Same name with a different entity type must not match.
+	if got := tree.Find(fwk.PodGroupKey("default", "mid")); got != nil {
+		t.Errorf("Find(PodGroup mid) = %+v, want nil", got)
+	}
+	if got := (*GroupSchedulingResult)(nil).Find(root); got != nil {
+		t.Errorf("nil.Find(root) = %+v, want nil", got)
+	}
+}
+
+func TestSchedulingOutcome(t *testing.T) {
+	ancestor := fwk.PodGroupKey("default", "gang-pg")
+	tests := []struct {
+		name           string
+		evaluated      bool
+		status         *fwk.Status
+		failedAncestor *fwk.EntityKey
+		want           SchedulingOutcome
+	}{
+		{
+			name:      "not evaluated without failedAncestor",
+			evaluated: false,
+			status:    fwk.NewStatus(fwk.Unschedulable, "skipped"),
+			want:      SchedulingOutcomeSkipped,
+		},
+		{
+			name:           "not evaluated with failedAncestor and success status",
+			evaluated:      false,
+			status:         fwk.NewStatus(fwk.Success),
+			failedAncestor: &ancestor,
+			want:           SchedulingOutcomeSkipped,
+		},
+		{
+			name:      "evaluated success without failedAncestor",
+			evaluated: true,
+			status:    fwk.NewStatus(fwk.Success),
+			want:      SchedulingOutcomeScheduled,
+		},
+		{
+			name:      "evaluated unschedulable without failedAncestor",
+			evaluated: true,
+			status:    fwk.NewStatus(fwk.Unschedulable, "no nodes"),
+			want:      SchedulingOutcomeUnschedulable,
+		},
+		{
+			name:           "evaluated success with failedAncestor",
+			evaluated:      true,
+			status:         fwk.NewStatus(fwk.Success),
+			failedAncestor: &ancestor,
+			want:           SchedulingOutcomeTentativelyScheduled,
+		},
+		{
+			name:           "evaluated with status overwritten by failedAncestor",
+			evaluated:      true,
+			status:         fwk.NewStatus(fwk.Unschedulable, "ancestor failed"),
+			failedAncestor: &ancestor,
+			want:           SchedulingOutcomeTentativelyScheduled,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := schedulingOutcome(tt.evaluated, tt.status, tt.failedAncestor); got != tt.want {
+				t.Errorf("schedulingOutcome(%v, %v, %v) = %q, want %q", tt.evaluated, tt.status, tt.failedAncestor, got, tt.want)
+			}
+		})
+	}
+}

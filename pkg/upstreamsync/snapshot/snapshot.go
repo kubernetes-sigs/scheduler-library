@@ -563,10 +563,12 @@ func (s *ClusterSnapshot) ScheduleWorkload(ctx context.Context, pods []*v1.Pod, 
 	// Second, try scheduling without preemption with all nodes available.
 	// Fit here means the workload needs to wait for preemption of CommittedVictims.
 	if len(opts.CommittedVictims) > 0 {
+		pass1GroupResult := initialResult.GroupResult
 		rootCycleState = framework.NewCycleState()
 		initialResult = s.scheduleWorkloadWithoutPreemption(ctx, podAlg, pgAlg, schedFramework, rootCycleState, queuedPodGroupInfo, opts, false /* assumeInSnapshot */)
 		if initialResult.Status.IsSuccess() {
 			initialResult.Status = fwk.NewStatus(fwk.Unschedulable, "waiting for preemption of committed victims")
+			initialResult.GroupResult = pass1GroupResult
 			initialResult.WaitingForPreemption = true
 			return initialResult
 		}
@@ -639,9 +641,11 @@ func (s *ClusterSnapshot) scheduleWorkloadWithoutPreemption(
 		return WorkloadSchedulingResult{Status: rootResult.Status()}
 	}
 	if !rootResult.Status().IsSuccess() {
+		podResults, groupResult := buildFailedWorkloadResults(queuedPodGroupInfo, podGroupCycleState, algResultsMap)
 		return WorkloadSchedulingResult{
-			Status:     rootResult.Status(),
-			PodResults: buildFailedWorkloadPodResults(queuedPodGroupInfo, podGroupCycleState, algResultsMap),
+			Status:      rootResult.Status(),
+			PodResults:  podResults,
+			GroupResult: groupResult,
 		}
 	}
 
@@ -692,9 +696,11 @@ func (s *ClusterSnapshot) scheduleWorkloadWithoutPreemption(
 			})
 		}
 	}
+	_, groupResult := completeAndBuildGroupResult(queuedPodGroupInfo, podGroupCycleState, algResultsMap)
 	return WorkloadSchedulingResult{
-		Status:     rootResult.Status(),
-		PodResults: podResults,
+		Status:      rootResult.Status(),
+		PodResults:  podResults,
+		GroupResult: groupResult,
 	}
 }
 
@@ -736,26 +742,22 @@ func (s *ClusterSnapshot) workloadPreemption(
 	return WorkloadSchedulingResult{
 		Status:               initialResult.Status,
 		PodResults:           podResults,
+		GroupResult:          initialResult.GroupResult,
 		WaitingForPreemption: true,
 		PreemptionVictims:    preemptedVictims,
 	}
 }
 
-// buildFailedWorkloadPodResults completes pod group results across the hierarchy and traverses
-// the hierarchy in DFS order to collect results for all pods with SelectedNodeName cleared.
-func buildFailedWorkloadPodResults(
+// buildFailedWorkloadResults completes pod group results across the hierarchy, builds the
+// structured GroupResult tree in evaluation order, and collects flat per-pod results
+// with SelectedNodeName cleared.
+func buildFailedWorkloadResults(
 	root *framework.QueuedPodGroupInfo,
 	podGroupCycleState *framework.CycleState,
 	algResultsMap map[fwk.EntityKey]*scheduler.PodGroupScheduledResult,
-) []SchedulingResult {
-	var completePGResults map[fwk.EntityKey]*upstreamsync.PodGroupScheduledResult
-	if utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup) && root.GetType() == fwk.CompositePodGroupKeyType {
-		completePGResults = upstreamsync.CompleteCompositePodGroupAlgorithmResult(root, podGroupCycleState, algResultsMap)
-	} else {
-		queuedPodInfos := root.PodInfosForGroup(root.PodGroupInfo.GetKey())
-		result := upstreamsync.CompletePodGroupAlgorithmResult(queuedPodInfos, podGroupCycleState, algResultsMap[root.PodGroupInfo.GetKey()])
-		completePGResults = map[fwk.EntityKey]*upstreamsync.PodGroupScheduledResult{root.PodGroupInfo.GetKey(): result}
-	}
+) ([]SchedulingResult, *GroupSchedulingResult) {
+	completePGResults, groupResult := completeAndBuildGroupResult(root, podGroupCycleState, algResultsMap)
+
 	var results []SchedulingResult
 	var walk func(pgi *framework.PodGroupInfo)
 	walk = func(pgi *framework.PodGroupInfo) {
@@ -765,21 +767,131 @@ func buildFailedWorkloadPodResults(
 		for _, child := range pgi.Children() {
 			walk(child)
 		}
-		groupResult, ok := completePGResults[pgi.GetKey()]
-		if !ok || groupResult == nil {
+		pgRes, ok := completePGResults[pgi.GetKey()]
+		if !ok || pgRes == nil {
 			return
 		}
-		for _, pRes := range groupResult.PodResults() {
+		var cachedFailedAncestor *fwk.EntityKey
+		for _, pRes := range pgRes.PodResults() {
+			var failedAncestor *fwk.EntityKey
+			if key, ok := pRes.FailedAncestor(); ok {
+				if cachedFailedAncestor == nil || *cachedFailedAncestor != key {
+					cachedFailedAncestor = new(key)
+				}
+				failedAncestor = cachedFailedAncestor
+			}
 			results = append(results, SchedulingResult{
 				Pod:              pRes.GetPod(),
 				Status:           pRes.Status(),
+				FailedAncestor:   failedAncestor,
 				SelectedNodeName: "",
 				CycleState:       pRes.GetCycleState(),
 			})
 		}
 	}
 	walk(root.PodGroupInfo)
-	return results
+	return results, groupResult
+}
+
+// completeAndBuildGroupResult completes results across the pod group hierarchy and converts
+// them into a structured GroupSchedulingResult tree rooted at root.
+func completeAndBuildGroupResult(
+	root *framework.QueuedPodGroupInfo,
+	podGroupCycleState *framework.CycleState,
+	algResultsMap map[fwk.EntityKey]*scheduler.PodGroupScheduledResult,
+) (map[fwk.EntityKey]*upstreamsync.PodGroupScheduledResult, *GroupSchedulingResult) {
+	// Track which groups were evaluated and how many pods ran before completion inserts skipped entries.
+	evaluatedPods := make(map[fwk.EntityKey]int, len(algResultsMap))
+	for key, res := range algResultsMap {
+		evaluatedPods[key] = len(res.PodResults())
+	}
+
+	var completePGResults map[fwk.EntityKey]*upstreamsync.PodGroupScheduledResult
+	if utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup) && root.GetType() == fwk.CompositePodGroupKeyType {
+		completePGResults = upstreamsync.CompleteCompositePodGroupAlgorithmResult(root, podGroupCycleState, algResultsMap)
+	} else {
+		queuedPodInfos := root.PodInfosForGroup(root.PodGroupInfo.GetKey())
+		result := upstreamsync.CompletePodGroupAlgorithmResult(queuedPodInfos, podGroupCycleState, algResultsMap[root.PodGroupInfo.GetKey()])
+		completePGResults = map[fwk.EntityKey]*upstreamsync.PodGroupScheduledResult{root.PodGroupInfo.GetKey(): result}
+	}
+
+	res := buildGroupSchedulingResult(root.PodGroupInfo, completePGResults, evaluatedPods)
+	return completePGResults, &res
+}
+
+// buildGroupSchedulingResult recursively builds a GroupSchedulingResult node for PodGroupInfo in evaluation order,
+// omitting children and pods for skipped groups.
+func buildGroupSchedulingResult(
+	pgi *framework.PodGroupInfo,
+	completePGResults map[fwk.EntityKey]*upstreamsync.PodGroupScheduledResult,
+	evaluatedPods map[fwk.EntityKey]int,
+) GroupSchedulingResult {
+	key := pgi.GetKey()
+	groupResult := completePGResults[key]
+	evalCnt, evaluated := evaluatedPods[key]
+	var failedAncestor *fwk.EntityKey
+	if ancestorKey, ok := groupResult.FailedAncestor(); ok {
+		failedAncestor = &ancestorKey
+	}
+	node := GroupSchedulingResult{
+		Key:            key,
+		Outcome:        schedulingOutcome(evaluated, groupResult.Status(), failedAncestor),
+		Status:         groupResult.Status(),
+		FailedAncestor: failedAncestor,
+	}
+	// Skipped entities were not evaluated and have no children or pod outcomes.
+	if node.Outcome == SchedulingOutcomeSkipped {
+		return node
+	}
+	if children := pgi.Children(); len(children) > 0 {
+		node.Children = make([]GroupSchedulingResult, 0, len(children))
+		for _, child := range children {
+			node.Children = append(node.Children, buildGroupSchedulingResult(child, completePGResults, evaluatedPods))
+		}
+		return node
+	}
+	node.Pods = buildPodSchedulingResults(groupResult.PodResults(), evalCnt)
+	return node
+}
+
+// buildPodSchedulingResults converts a leaf PodGroup's completed pod results into PodSchedulingResult
+// entries, marking pods at or past evaluatedCount as Skipped.
+func buildPodSchedulingResults(podResults []upstreamsync.PodScheduledResult, evaluatedCount int) []PodSchedulingResult {
+	if len(podResults) == 0 {
+		return nil
+	}
+	pods := make([]PodSchedulingResult, 0, len(podResults))
+	var cachedFailedAncestor *fwk.EntityKey
+	for i, pRes := range podResults {
+		var failedAncestor *fwk.EntityKey
+		if key, ok := pRes.FailedAncestor(); ok {
+			if cachedFailedAncestor == nil || *cachedFailedAncestor != key {
+				cachedFailedAncestor = new(key)
+			}
+			failedAncestor = cachedFailedAncestor
+		}
+		pods = append(pods, PodSchedulingResult{
+			Pod:            pRes.GetPod(),
+			Outcome:        schedulingOutcome(i < evaluatedCount, pRes.Status(), failedAncestor),
+			Status:         pRes.Status(),
+			FailedAncestor: failedAncestor,
+		})
+	}
+	return pods
+}
+
+func schedulingOutcome(evaluated bool, status *fwk.Status, failedAncestor *fwk.EntityKey) SchedulingOutcome {
+	if !evaluated {
+		return SchedulingOutcomeSkipped
+	}
+	switch {
+	case failedAncestor != nil:
+		return SchedulingOutcomeTentativelyScheduled
+	case status.IsSuccess():
+		return SchedulingOutcomeScheduled
+	default:
+		return SchedulingOutcomeUnschedulable
+	}
 }
 
 // buildWorkloadPodResults converts PodGroupPostFilterResult to SchedulingResult.
