@@ -49,8 +49,9 @@ does upstream, so a name that collides with an in-tree plugin is an error.
 ### Limitations
 
 * **Only a subset of extension points is executed.** The simulation only runs the extension points
-  necessary for in-memory placement simulation. The exact list of extension points executed is defined
-  in [`pkg/upstreamsync/scheduler.go`](pkg/upstreamsync/scheduler.go) (see `Scheduler.SchedulePod`).
+  necessary for in-memory placement simulation, delegating to upstream `k8s.io/kubernetes/pkg/scheduler`'s
+  `SchedulingAlgorithm` and `PodGroupSchedulingAlgorithm` via
+  [`pkg/upstreamsync/snapshot`](pkg/upstreamsync/snapshot).
   Note that `QueueSort` and `Bind` plugins must still be present in the profile — the framework
   refuses to build without them — but they are not used by the simulation.
 * **`handle.KubeConfig()` is available, but read-only.** It is populated automatically from the

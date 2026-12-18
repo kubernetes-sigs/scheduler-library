@@ -17,6 +17,7 @@ package snapshot
 import (
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	v1 "k8s.io/api/core/v1"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -182,6 +183,7 @@ func TestBuildPodGroupHierarchy(t *testing.T) {
 		wantRootName       string
 		wantType           fwk.EntityKeyType
 		wantChildren       int
+		wantPodOrder       map[string][]string
 		wantErr            bool
 	}{
 		{
@@ -195,6 +197,21 @@ func TestBuildPodGroupHierarchy(t *testing.T) {
 			wantType:     fwk.PodGroupKeyType,
 			wantChildren: 0,
 			wantErr:      false,
+		},
+		{
+			name: "preserves input order for equal-priority pods",
+			pods: []*v1.Pod{
+				testutils.MakePod("pod-c", "pg1", ""),
+				testutils.MakePod("pod-a", "pg1", ""),
+				testutils.MakePod("pod-b", "pg1", ""),
+			},
+			podGroups:    []*schedulingv1beta1.PodGroup{pg1},
+			wantRootName: "pg1",
+			wantType:     fwk.PodGroupKeyType,
+			wantChildren: 0,
+			wantPodOrder: map[string][]string{
+				"pg1": {"pod-c", "pod-a", "pod-b"},
+			},
 		},
 		{
 			name: "multi-level hierarchy",
@@ -280,6 +297,16 @@ func TestBuildPodGroupHierarchy(t *testing.T) {
 				}
 				if len(root.Children()) != tt.wantChildren {
 					t.Errorf("BuildPodGroupHierarchy() children count = %d, want %d", len(root.Children()), tt.wantChildren)
+				}
+				for pgName, wantOrder := range tt.wantPodOrder {
+					podInfos := root.PodInfosForGroup(fwk.PodGroupKey(metav1.NamespaceDefault, pgName))
+					gotOrder := make([]string, len(podInfos))
+					for i, pi := range podInfos {
+						gotOrder[i] = pi.Pod.Name
+					}
+					if diff := cmp.Diff(wantOrder, gotOrder); diff != "" {
+						t.Errorf("PodInfosForGroup(%q) order mismatch (-want +got):\n%s", pgName, diff)
+					}
 				}
 			}
 		})
