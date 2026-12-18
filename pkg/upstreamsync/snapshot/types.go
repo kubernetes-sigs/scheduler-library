@@ -83,6 +83,10 @@ type SchedulingResult struct {
 	Pod *v1.Pod
 	// Status is the outcome of the scheduling cycle: success, or the reason the pod was rejected.
 	Status *fwk.Status
+	// FailedAncestor is the key of the nearest failed ancestor group that caused this pod to fail
+	// in [ClusterSnapshot.ScheduleWorkload]. It is nil when the pod succeeded, failed on its own,
+	// or was not scheduled as part of a workload.
+	FailedAncestor *fwk.EntityKey
 	// SelectedNodeName is the node the pod was scheduled on, empty if it was not scheduled.
 	SelectedNodeName string
 	// CycleState holds the per-cycle plugin data recorded during scheduling, which is used
@@ -152,6 +156,72 @@ type PreemptionFilter = preemption.PreemptionFilter
 // WorkloadPreemptionOptions configures victim selection and filtering for workload preemption.
 type WorkloadPreemptionOptions = preemption.WorkloadPreemptionOptions
 
+// SchedulingOutcome describes the individual evaluation outcome of an entity (CompositePodGroup,
+// PodGroup, or Pod) within a workload scheduling attempt.
+type SchedulingOutcome string
+
+const (
+	// SchedulingOutcomeScheduled indicates the entity was scheduled as part of a successful
+	// workload scheduling attempt.
+	SchedulingOutcomeScheduled SchedulingOutcome = "Scheduled"
+	// SchedulingOutcomeTentativelyScheduled indicates the entity succeeded locally during the
+	// attempt, but could not be committed because an ancestor group failed.
+	SchedulingOutcomeTentativelyScheduled SchedulingOutcome = "TentativelyScheduled"
+	// SchedulingOutcomeUnschedulable indicates the entity was rejected on its own (e.g., pod filter
+	// rejection, PlacementGenerate rejection, or unmet gang minCount).
+	SchedulingOutcomeUnschedulable SchedulingOutcome = "Unschedulable"
+	// SchedulingOutcomeSkipped indicates the entity was not evaluated because an ancestor group
+	// stopped early (e.g., PlacementGenerate or PlacementFeasible failure). Skipped entities have
+	// no children.
+	SchedulingOutcomeSkipped SchedulingOutcome = "Skipped"
+)
+
+// GroupSchedulingResult represents a group node in the structured scheduling result tree of a
+// workload scheduling attempt, in evaluation order.
+type GroupSchedulingResult struct {
+	// Key uniquely identifies the group.
+	Key fwk.EntityKey
+	// Outcome reports whether this group was scheduled, tentatively scheduled, unschedulable, or skipped.
+	Outcome SchedulingOutcome
+	// Status is the completed scheduling status of this group.
+	Status *fwk.Status
+	// FailedAncestor is the key of the nearest ancestor group whose own failure caused this group
+	// to fail, or nil when this group succeeded or failed on its own.
+	FailedAncestor *fwk.EntityKey
+	// Children holds child group nodes in evaluation order.
+	// Empty for leaf PodGroups and skipped entities.
+	Children []GroupSchedulingResult
+	// Pods holds pod-level outcomes for an evaluated leaf PodGroup in evaluation order.
+	// Empty for CompositePodGroups and skipped entities.
+	Pods []PodSchedulingResult
+}
+
+// Find returns the node in the group result tree with the given EntityKey, or nil if not found.
+func (g *GroupSchedulingResult) Find(key fwk.EntityKey) *GroupSchedulingResult {
+	if g.Key == key {
+		return g
+	}
+	for i := range g.Children {
+		if found := g.Children[i].Find(key); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// PodSchedulingResult represents a Pod leaf in a GroupSchedulingResult tree.
+type PodSchedulingResult struct {
+	// Pod is the pod evaluated (or skipped) in this attempt.
+	Pod *v1.Pod
+	// Outcome reports whether this pod was scheduled, tentatively scheduled, unschedulable, or skipped.
+	Outcome SchedulingOutcome
+	// Status is the pod's completed scheduling status.
+	Status *fwk.Status
+	// FailedAncestor is the key of the nearest failed ancestor group that caused this pod to fail,
+	// or nil when the pod succeeded or failed on its own.
+	FailedAncestor *fwk.EntityKey
+}
+
 // WorkloadSchedulingResult is the result of the ScheduleWorkload operation.
 type WorkloadSchedulingResult struct {
 	// Status reports the outcome of scheduling without waiting for preemption, or an error.
@@ -190,6 +260,11 @@ type WorkloadSchedulingResult struct {
 	// Status explaining why each pod or its pod group could not be scheduled (or is empty when that attempt was
 	// skipped by [PreemptionFilter.MayFit] or when Status has code [fwk.Error]).
 	PodResults []SchedulingResult
+
+	// GroupResult is the structured scheduling result tree rooted at the workload's root group,
+	// capturing the outcome of scheduling without preemption (also preserved when waiting on preemption).
+	// It is nil when scheduling did not run (e.g., on error or empty input).
+	GroupResult *GroupSchedulingResult
 
 	// WaitingForPreemption specifies whether the workload fits only after ongoing or newly required preemptions finish.
 	// When true, Status has code [fwk.Unschedulable] and either [WorkloadSchedulingResult.PreemptionVictims] is empty
