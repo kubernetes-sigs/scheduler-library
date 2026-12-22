@@ -42,6 +42,7 @@ import (
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	tf "k8s.io/kubernetes/pkg/scheduler/testing/framework"
+	"k8s.io/utils/ptr"
 	testutils "sigs.k8s.io/scheduler-library/pkg/upstreamsync/testutils"
 )
 
@@ -66,9 +67,19 @@ func cloneStatus(s *fwk.Status) *fwk.Status {
 	return s.Clone()
 }
 
+// entityKeyPtr converts a (key, ok) FailedAncestor result to a pointer for ptr.Equal comparisons.
+func entityKeyPtr(key fwk.EntityKey, ok bool) *fwk.EntityKey {
+	if !ok {
+		return nil
+	}
+	return &key
+}
+
 func TestCompletePodGroupAlgorithmResult(t *testing.T) {
 	pg := testutils.MakeGangPodGroup("pg1", "", 3)
 	pgInfo := framework.NewPodGroupInfo(fwk.NewGenericPodGroup(pg))
+	pgKey := pgInfo.GetKey()
+	ancestorKey := fwk.CompositePodGroupKey("default", "root-cpg")
 
 	qpi1 := mustQueuedPodInfo(t, testutils.MakePod("pod1", "pg1", "1"), 0)
 	qpi2 := mustQueuedPodInfo(t, testutils.MakePod("pod2", "pg1", "1"), 1)
@@ -76,19 +87,21 @@ func TestCompletePodGroupAlgorithmResult(t *testing.T) {
 	qpi4 := mustQueuedPodInfo(t, testutils.MakePod("pod4", "pg1", "1"), 3)
 
 	type wantPod struct {
-		name     string
-		code     fwk.Code
-		msgSub   string
-		nodeName string
+		name           string
+		code           fwk.Code
+		msgSub         string
+		nodeName       string
+		failedAncestor *fwk.EntityKey
 	}
 
 	tests := []struct {
-		name         string
-		queuedPods   []*framework.QueuedPodInfo
-		groupStatus  *fwk.Status
-		podResults   []PodScheduledResult
-		wantPods     []wantPod
-		checkSkipped bool
+		name                string
+		queuedPods          []*framework.QueuedPodInfo
+		groupStatus         *fwk.Status
+		groupFailedAncestor *fwk.EntityKey
+		podResults          []PodScheduledResult
+		wantPods            []wantPod
+		checkSkipped        bool
 	}{
 		{
 			name:        "success keeps all evaluated pod results intact",
@@ -114,9 +127,9 @@ func TestCompletePodGroupAlgorithmResult(t *testing.T) {
 				{podInfo: qpi2, status: fwk.NewStatus(fwk.Unschedulable, "insufficient cpu")},
 			},
 			wantPods: []wantPod{
-				{name: "pod1", code: fwk.Unschedulable, msgSub: "fewer than minCount pods fit", nodeName: "node1"},
+				{name: "pod1", code: fwk.Unschedulable, msgSub: "fewer than minCount pods fit", nodeName: "node1", failedAncestor: &pgKey},
 				{name: "pod2", code: fwk.Unschedulable, msgSub: "insufficient cpu"},
-				{name: "pod3", code: fwk.Unschedulable, msgSub: "fewer than minCount pods fit"},
+				{name: "pod3", code: fwk.Unschedulable, msgSub: "fewer than minCount pods fit", failedAncestor: &pgKey},
 			},
 			checkSkipped: true,
 		},
@@ -130,7 +143,7 @@ func TestCompletePodGroupAlgorithmResult(t *testing.T) {
 				{podInfo: qpi3, status: fwk.NewStatus(fwk.Unschedulable, "insufficient memory")},
 			},
 			wantPods: []wantPod{
-				{name: "pod1", code: fwk.Unschedulable, msgSub: "group quorum not met", nodeName: "node1"},
+				{name: "pod1", code: fwk.Unschedulable, msgSub: "group quorum not met", nodeName: "node1", failedAncestor: &pgKey},
 				{name: "pod2", code: fwk.Unschedulable, msgSub: "insufficient cpu"},
 				{name: "pod3", code: fwk.Unschedulable, msgSub: "insufficient memory"},
 			},
@@ -145,10 +158,24 @@ func TestCompletePodGroupAlgorithmResult(t *testing.T) {
 				{podInfo: qpi3, status: fwk.AsStatus(errors.New("pod3 specific error"))},
 			},
 			wantPods: []wantPod{
-				{name: "pod1", code: fwk.Error, msgSub: `parent pod group "pg1" encountered an error`, nodeName: "node1"},
-				{name: "pod2", code: fwk.Error, msgSub: `parent pod group "pg1" encountered an error`},
+				{name: "pod1", code: fwk.Error, msgSub: `parent pod group "pg1" encountered an error`, nodeName: "node1", failedAncestor: &pgKey},
+				{name: "pod2", code: fwk.Error, msgSub: `parent pod group "pg1" encountered an error`, failedAncestor: &pgKey},
 				{name: "pod3", code: fwk.Error, msgSub: "pod3 specific error"},
-				{name: "pod4", code: fwk.Error, msgSub: `parent pod group "pg1" encountered an error`},
+				{name: "pod4", code: fwk.Error, msgSub: `parent pod group "pg1" encountered an error`, failedAncestor: &pgKey},
+			},
+			checkSkipped: true,
+		},
+		{
+			name:                "preserves propagated failedAncestor from composite ancestor",
+			queuedPods:          []*framework.QueuedPodInfo{qpi1, qpi2},
+			groupStatus:         fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "root-cpg" is unschedulable`),
+			groupFailedAncestor: &ancestorKey,
+			podResults: []PodScheduledResult{
+				{podInfo: qpi1, scheduleResult: scheduler.ScheduleResult{SuggestedHost: "node1"}, status: nil},
+			},
+			wantPods: []wantPod{
+				{name: "pod1", code: fwk.Unschedulable, msgSub: `ancestor composite pod group "root-cpg" is unschedulable`, nodeName: "node1", failedAncestor: &ancestorKey},
+				{name: "pod2", code: fwk.Unschedulable, msgSub: `ancestor composite pod group "root-cpg" is unschedulable`, failedAncestor: &ancestorKey},
 			},
 			checkSkipped: true,
 		},
@@ -159,9 +186,10 @@ func TestCompletePodGroupAlgorithmResult(t *testing.T) {
 			pgState := framework.NewCycleState()
 			initialLen := len(tt.podResults)
 			res := &PodGroupScheduledResult{
-				podGroupInfo: pgInfo,
-				podResults:   append([]PodScheduledResult(nil), tt.podResults...),
-				status:       cloneStatus(tt.groupStatus),
+				podGroupInfo:   pgInfo,
+				podResults:     append([]PodScheduledResult(nil), tt.podResults...),
+				status:         cloneStatus(tt.groupStatus),
+				failedAncestor: tt.groupFailedAncestor,
 			}
 
 			got := completePodGroupAlgorithmResult(tt.queuedPods, pgState, res)
@@ -182,6 +210,9 @@ func TestCompletePodGroupAlgorithmResult(t *testing.T) {
 				}
 				if pRes.GetNodeName() != want.nodeName {
 					t.Errorf("podResults[%d] (%s) nodeName = %q, want %q", i, want.name, pRes.GetNodeName(), want.nodeName)
+				}
+				if gotAncestor := entityKeyPtr(pRes.FailedAncestor()); !ptr.Equal(gotAncestor, want.failedAncestor) {
+					t.Errorf("podResults[%d] (%s) FailedAncestor() = %v, want %v", i, want.name, gotAncestor, want.failedAncestor)
 				}
 				if tt.checkSkipped && i >= initialLen {
 					cs := pRes.GetCycleState()
@@ -211,11 +242,15 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 	subInfo2 := framework.NewPodGroupInfo(fwk.NewGenericCompositePodGroup(testutils.MakeGangCompositePodGroup("sub2", "root", 2)), pgInfo3, pgInfo4)
 
 	rootInfo := framework.NewPodGroupInfo(fwk.NewGenericCompositePodGroup(testutils.MakeGangCompositePodGroup("root", "", 2)), subInfo1, subInfo2)
+	rootKey := rootInfo.GetKey()
+	sub1Key := subInfo1.GetKey()
+	sub2Key := subInfo2.GetKey()
 
 	tests := []struct {
-		name            string
-		initialStatuses map[*framework.PodGroupInfo]*fwk.Status
-		wantStatuses    map[*framework.PodGroupInfo]*fwk.Status
+		name                string
+		initialStatuses     map[*framework.PodGroupInfo]*fwk.Status
+		wantStatuses        map[*framework.PodGroupInfo]*fwk.Status
+		wantFailedAncestors map[*framework.PodGroupInfo]*fwk.EntityKey
 	}{
 		{
 			name: "all groups succeed",
@@ -258,6 +293,12 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				pgInfo3:  fwk.NewStatus(fwk.Unschedulable, "pg3 unschedulable"),
 				pgInfo4:  fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "sub2" is unschedulable`),
 			},
+			wantFailedAncestors: map[*framework.PodGroupInfo]*fwk.EntityKey{
+				subInfo1: &rootKey,
+				pgInfo1:  &rootKey,
+				pgInfo2:  &rootKey,
+				pgInfo4:  &sub2Key,
+			},
 		},
 		{
 			name: "root unschedulable and unresolvable propagates code to successful and unevaluated descendants while keeping specific child failure",
@@ -279,6 +320,13 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				pgInfo3:  fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "sub2" is unschedulable`),
 				pgInfo4:  fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "sub2" is unschedulable`),
 			},
+			wantFailedAncestors: map[*framework.PodGroupInfo]*fwk.EntityKey{
+				subInfo1: &rootKey,
+				pgInfo1:  &rootKey,
+				pgInfo2:  &rootKey,
+				pgInfo3:  &sub2Key,
+				pgInfo4:  &sub2Key,
+			},
 		},
 		{
 			name: "root error overrides child non-error failure and unevaluated descendants",
@@ -297,6 +345,14 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				pgInfo3:  fwk.AsStatus(errors.New(`ancestor composite pod group "root" encountered an error`)),
 				pgInfo4:  fwk.AsStatus(errors.New(`ancestor composite pod group "root" encountered an error`)),
 			},
+			wantFailedAncestors: map[*framework.PodGroupInfo]*fwk.EntityKey{
+				subInfo1: &rootKey,
+				pgInfo1:  &rootKey,
+				pgInfo2:  &rootKey,
+				subInfo2: &rootKey,
+				pgInfo3:  &rootKey,
+				pgInfo4:  &rootKey,
+			},
 		},
 		{
 			name: "child error is preserved when root also has error and propagates to child subtree",
@@ -314,6 +370,13 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				subInfo2: fwk.AsStatus(errors.New(`ancestor composite pod group "root" encountered an error`)),
 				pgInfo3:  fwk.AsStatus(errors.New(`ancestor composite pod group "root" encountered an error`)),
 				pgInfo4:  fwk.AsStatus(errors.New(`ancestor composite pod group "root" encountered an error`)),
+			},
+			wantFailedAncestors: map[*framework.PodGroupInfo]*fwk.EntityKey{
+				pgInfo1:  &sub1Key,
+				pgInfo2:  &sub1Key,
+				subInfo2: &rootKey,
+				pgInfo3:  &rootKey,
+				pgInfo4:  &rootKey,
 			},
 		},
 		{
@@ -336,6 +399,10 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				pgInfo3:  fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "sub2" is unschedulable`),
 				pgInfo4:  fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "sub2" is unschedulable`),
 			},
+			wantFailedAncestors: map[*framework.PodGroupInfo]*fwk.EntityKey{
+				pgInfo3: &sub2Key,
+				pgInfo4: &sub2Key,
+			},
 		},
 	}
 
@@ -349,7 +416,7 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				}
 			}
 
-			completeCompositePodGroupAlgorithmResultMap(rootInfo, pgResults, nil)
+			completeCompositePodGroupAlgorithmResultMap(rootInfo, pgResults)
 
 			if len(pgResults) != len(tt.wantStatuses) {
 				t.Fatalf("len(pgResults) = %d, want %d", len(pgResults), len(tt.wantStatuses))
@@ -365,6 +432,10 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				}
 				if got.Status().Message() != want.Message() {
 					t.Errorf("%v status message = %q, want %q", pgi.GetKey(), got.Status().Message(), want.Message())
+				}
+				wantAncestor := tt.wantFailedAncestors[pgi]
+				if gotAncestor := entityKeyPtr(got.FailedAncestor()); !ptr.Equal(gotAncestor, wantAncestor) {
+					t.Errorf("%v FailedAncestor() = %v, want %v", pgi.GetKey(), gotAncestor, wantAncestor)
 				}
 			}
 		})
@@ -464,16 +535,21 @@ func TestCompleteAlgorithmResult_FromUpstream(t *testing.T) {
 			t.Fatalf("expected upstream algorithm to stop early before pod3, got %d pod results", len(upstreamRoot.PodResults()))
 		}
 
-		completed := CompletePodGroupAlgorithmResult(qpg.PodInfosForGroup(qpg.PodGroupInfo.GetKey()), pgCycleState, upstreamRoot)
+		pgKey := qpg.PodGroupInfo.GetKey()
+		completed := CompletePodGroupAlgorithmResult(qpg.PodInfosForGroup(pgKey), pgCycleState, upstreamRoot)
 		if completed.Status().Code() != fwk.Unschedulable {
 			t.Fatalf("completed status = %v, want Unschedulable", completed.Status())
 		}
 		if len(completed.PodResults()) != 3 {
 			t.Fatalf("len(completed.PodResults()) = %d, want 3", len(completed.PodResults()))
 		}
+		wantFailedAncestors := []*fwk.EntityKey{&pgKey, nil, &pgKey}
 		for i, pRes := range completed.PodResults() {
 			if pRes.Status().Code() != fwk.Unschedulable {
 				t.Errorf("completed podResults[%d] (%s) status = %v, want Unschedulable", i, pRes.GetPod().Name, pRes.Status())
+			}
+			if gotAncestor := entityKeyPtr(pRes.FailedAncestor()); !ptr.Equal(gotAncestor, wantFailedAncestors[i]) {
+				t.Errorf("completed podResults[%d] (%s) FailedAncestor() = %v, want %v", i, pRes.GetPod().Name, gotAncestor, wantFailedAncestors[i])
 			}
 			if pRes.GetCycleState() == nil {
 				t.Errorf("completed podResults[%d] (%s) has nil CycleState", i, pRes.GetPod().Name)
@@ -525,15 +601,17 @@ func TestCompleteAlgorithmResult_FromUpstream(t *testing.T) {
 		}
 		completed := CompleteCompositePodGroupAlgorithmResult(qpg, pgCycleState, upstreamResults)
 
+		rootKey := rootInfo.GetKey()
 		const wantAncestorMsg = `ancestor composite pod group "root-cpg" is unschedulable`
 		for _, tc := range []struct {
-			name            string
-			key             fwk.EntityKey
-			wantAncestorMsg bool
+			name               string
+			key                fwk.EntityKey
+			wantAncestorMsg    bool
+			wantFailedAncestor *fwk.EntityKey
 		}{
-			{name: "pg1", key: pgInfo1.GetKey(), wantAncestorMsg: true},
-			{name: "pg2", key: pgInfo2.GetKey(), wantAncestorMsg: false},
-			{name: "pg3", key: pgInfo3.GetKey(), wantAncestorMsg: true},
+			{name: "pg1", key: pgInfo1.GetKey(), wantAncestorMsg: true, wantFailedAncestor: &rootKey},
+			{name: "pg2", key: pgInfo2.GetKey(), wantAncestorMsg: false, wantFailedAncestor: nil},
+			{name: "pg3", key: pgInfo3.GetKey(), wantAncestorMsg: true, wantFailedAncestor: &rootKey},
 		} {
 			pgRes := completed[tc.key]
 			if pgRes == nil {
@@ -545,12 +623,18 @@ func TestCompleteAlgorithmResult_FromUpstream(t *testing.T) {
 			if got := strings.Contains(pgRes.Status().Message(), wantAncestorMsg); got != tc.wantAncestorMsg {
 				t.Errorf("%s status message = %q, contains %q = %v, want %v", tc.name, pgRes.Status().Message(), wantAncestorMsg, got, tc.wantAncestorMsg)
 			}
+			if gotAncestor := entityKeyPtr(pgRes.FailedAncestor()); !ptr.Equal(gotAncestor, tc.wantFailedAncestor) {
+				t.Errorf("%s FailedAncestor() = %v, want %v", tc.name, gotAncestor, tc.wantFailedAncestor)
+			}
 			podResults := pgRes.PodResults()
 			if len(podResults) != 1 {
 				t.Fatalf("%s len(PodResults()) = %d, want 1", tc.name, len(podResults))
 			}
 			if podResults[0].Status().Code() != fwk.Unschedulable {
 				t.Errorf("%s podResults[0] status code = %v, want %v (msg=%q)", tc.name, podResults[0].Status().Code(), fwk.Unschedulable, podResults[0].Status().Message())
+			}
+			if gotAncestor := entityKeyPtr(podResults[0].FailedAncestor()); !ptr.Equal(gotAncestor, tc.wantFailedAncestor) {
+				t.Errorf("%s podResults[0] FailedAncestor() = %v, want %v", tc.name, gotAncestor, tc.wantFailedAncestor)
 			}
 			if podResults[0].GetCycleState() == nil {
 				t.Errorf("%s podResults[0] has nil CycleState", tc.name)
