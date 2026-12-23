@@ -1129,6 +1129,51 @@ func TestNewSchedulingSimulator_Parallelism(t *testing.T) {
 	}
 }
 
+func TestNewSchedulingSimulator_Extenders(t *testing.T) {
+	tests := []struct {
+		name          string
+		extenders     []schedulerapi.Extender
+		wantExtenders []string
+	}{
+		{
+			name: "no extenders configured",
+		},
+		{
+			name: "configured extender is forwarded to framework profiles",
+			extenders: []schedulerapi.Extender{
+				{URLPrefix: "http://127.0.0.1:12345", FilterVerb: "filter"},
+			},
+			wantExtenders: []string{"http://127.0.0.1:12345"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			cfg := minimalConfig()
+			cfg.Extenders = tc.extenders
+			client := fake.NewClientset()
+			sim, err := NewSchedulingSimulator(ctx, cfg, ReadonlyClient{client: client}, informers.NewSharedInformerFactory(client, 0))
+			if err != nil {
+				t.Fatalf("NewSchedulingSimulator failed: %v", err)
+			}
+
+			profiles, err := sim.buildProfileMap(ctx, cache.NewEmptySnapshot())
+			if err != nil {
+				t.Fatalf("buildProfileMap failed: %v", err)
+			}
+
+			var got []string
+			for _, extender := range profiles.Map["default-scheduler"].Extenders() {
+				got = append(got, extender.Name())
+			}
+			if !slices.Equal(got, tc.wantExtenders) {
+				t.Errorf("Extenders() = %v, want %v", got, tc.wantExtenders)
+			}
+		})
+	}
+}
+
 type simulatorTestVictim struct {
 	pods []*v1.Pod
 }

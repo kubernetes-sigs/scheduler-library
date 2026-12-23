@@ -183,6 +183,7 @@ func NewSchedulingSimulator(
 
 	var frameworkOpts []upstreamsync.Option
 	frameworkOpts = append(frameworkOpts, upstreamsync.WithProfiles(cfg.Profiles...))
+	frameworkOpts = append(frameworkOpts, upstreamsync.WithExtenders(cfg.Extenders...))
 	if cfg.Parallelism > 0 {
 		frameworkOpts = append(frameworkOpts, upstreamsync.WithParallelism(cfg.Parallelism))
 	}
