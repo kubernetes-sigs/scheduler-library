@@ -399,11 +399,14 @@ func (s *ClusterSnapshot) PreemptPods(ctx context.Context, pods []*v1.Pod) (_ *U
 		return errors.Join(errs...)
 	}
 
-	return &Unpreemption{
+	u := &Unpreemption{
 		pods:                   pods,
 		revertFn:               unpreemptFn,
 		validPreemptionVersion: s.stateVersionForPreemption,
-	}, nil
+	}
+	// A rollback puts the pods back, so the handle must not add them again.
+	s.undoLog.registerOperation(func() { u.reverted = true })
+	return u, nil
 }
 
 // Unpreempt undos the preemption done by the PreemptPods.
