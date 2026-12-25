@@ -427,6 +427,23 @@ func TestSnapshot_ActionSequences(t *testing.T) {
 			},
 		},
 		{
+			name:         "Preemption handle created in reverted transaction fails to unpreempt in another transaction",
+			assignedPods: map[string][]string{"node1": {"pod1"}},
+			steps: []stepFn{
+				inTransaction(Revert, preempt("u1", "pod1")),
+				inTransaction(Commit, unpreemptErr("u1", "preemption handle is invalid")),
+			},
+		},
+		{
+			name:         "Preemption handle created in reverted transaction fails to unpreempt after a permanent mutation",
+			assignedPods: map[string][]string{"node1": {"pod1"}},
+			steps: []stepFn{
+				inTransaction(Revert, preempt("u1", "pod1")),
+				schedule([]string{"pod"}, []string{"node1"}, SchedulePodsOptions{}),
+				unpreemptErr("u1", "preemption handle is invalid"),
+			},
+		},
+		{
 			name:         "Preemption handle created outside of transaction fails to unpreempt in transaction",
 			assignedPods: map[string][]string{"node1": {"pod1"}},
 			steps: []stepFn{
