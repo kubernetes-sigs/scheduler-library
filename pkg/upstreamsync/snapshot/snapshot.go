@@ -50,6 +50,9 @@ type unimplementedCache struct {
 // snapshot in-place and reverts the mutations made through the ClusterSnapshot since the previous
 // sync.
 // A ClusterSnapshot is not safe for concurrent use.
+//
+// Once a rollback has failed, the snapshot and the plugin state may be inconsistent and must not
+// be reused. Rebuild them, or recreate the ClusterState and repopulate its cache.
 type ClusterSnapshot struct {
 	// profiles holds the scheduling framework per scheduler name. All of them share
 	// schedulerSnapshot as their SnapshotSharedLister, so the plugins always see the mutations
@@ -71,6 +74,38 @@ type ClusterSnapshot struct {
 	// handles unusable, i.e. whenever the state they would be restoring into is no longer the one
 	// they were taken from. Unpreempt compares it with the value recorded in the handle.
 	stateVersionForPreemption uint64
+	// rollbackErr holds the errors of all failed undo operations, which cannot be repeated.
+	rollbackErr error
+}
+
+// restoreState rolls back to stateVersion. Once an undo operation has failed, this and every
+// later call return an error, and the outstanding Unpreemption handles are invalid.
+func (s *ClusterSnapshot) restoreState(stateVersion uint64) error {
+	if err := s.undoLog.restoreState(stateVersion); err != nil {
+		s.rollbackErr = errors.Join(s.rollbackErr, err)
+		s.stateVersionForPreemption++
+	}
+	if s.rollbackErr != nil {
+		return fmt.Errorf("rollback failed, snapshot must be rebuilt: %w", s.rollbackErr)
+	}
+	return nil
+}
+
+// undoAssume wraps the revert function of a pod assumed by the scheduler, which only logs its
+// errors. The returned operation fails if the pod is still on the node.
+func (s *ClusterSnapshot) undoAssume(pod *v1.Pod, nodeName string, revertFn func()) func() error {
+	return func() error {
+		nodeInfo, err := s.schedulerSnapshot.Get(nodeName)
+		if err != nil {
+			return fmt.Errorf("failed to remove pod %s during state revert: %w", klog.KObj(pod), err)
+		}
+		pods := len(nodeInfo.GetPods())
+		revertFn()
+		if len(nodeInfo.GetPods()) != pods-1 {
+			return fmt.Errorf("failed to remove pod %s from node %s during state revert", klog.KObj(pod), nodeName)
+		}
+		return nil
+	}
 }
 
 // undoLog is a stack of the operations reverting the mutations applied to the snapshot, most
@@ -78,7 +113,7 @@ type ClusterSnapshot struct {
 // running them until the recorded state version is reached again.
 type undoLog struct {
 	// undoOperations are the revert functions, in the order their mutations were applied.
-	undoOperations []func()
+	undoOperations []func() error
 	// stateVersion is incremented by every registered operation and decremented by every undone
 	// one. A caller records it before mutating and passes it to restoreState afterwards to undo
 	// exactly its own mutations.
@@ -88,7 +123,7 @@ type undoLog struct {
 // registerOperation pushes the revert function of a mutation that has just been applied.
 // A nil undoOperation is ignored, so that callers can pass the result of an operation that
 // did not change anything.
-func (ul *undoLog) registerOperation(undoOperation func()) {
+func (ul *undoLog) registerOperation(undoOperation func() error) {
 	if undoOperation != nil {
 		ul.undoOperations = append(ul.undoOperations, undoOperation)
 		ul.stateVersion++
@@ -96,21 +131,26 @@ func (ul *undoLog) registerOperation(undoOperation func()) {
 }
 
 // restoreState undoes the operations registered after the given state version was observed,
-// in the reverse order of their registration.
-func (ul *undoLog) restoreState(stateVersion uint64) {
+// in the reverse order of their registration. It runs all of them even if some fail.
+func (ul *undoLog) restoreState(stateVersion uint64) error {
+	var errs []error
 	for ul.stateVersion != stateVersion {
-		ul.undo()
+		if err := ul.undo(); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // undo pops the most recently registered operation and runs it.
-func (ul *undoLog) undo() {
+func (ul *undoLog) undo() error {
 	last := len(ul.undoOperations) - 1
 	undoOp := ul.undoOperations[last]
 	ul.undoOperations[last] = nil
 	ul.undoOperations = ul.undoOperations[:last]
-	undoOp()
+	err := undoOp()
 	ul.stateVersion--
+	return err
 }
 
 // New creates a new ClusterSnapshot stub wrapping the provided scheduler snapshot and frameworks.
@@ -131,12 +171,15 @@ func New(s *cache.Snapshot, profiles *upstreamsync.ProfileMap, percentageOfNodes
 
 // ResetMutations restores the snapshot to its state prior to any mutations,
 // executing all accumulated undo operations in reverse order.
+// It keeps returning an error once a rollback has failed.
 func (s *ClusterSnapshot) ResetMutations() error {
 	if s.transactionInProgress {
 		return fmt.Errorf("transaction is in progress, cannot reset mutations")
 	}
-	if s.undoLog.stateVersion > 0 {
-		s.undoLog.restoreState(0)
+	if s.undoLog.stateVersion > 0 || s.rollbackErr != nil {
+		if err := s.restoreState(0); err != nil {
+			return err
+		}
 		s.stateVersionForPreemption++
 	}
 	return nil
@@ -163,8 +206,11 @@ func (s *ClusterSnapshot) Transaction(ctx context.Context, transactionFn func() 
 	result, err := transactionFn()
 
 	if err != nil || result == Revert {
-		s.undoLog.restoreState(initialStateVersion)
-		s.stateVersionForPreemption = initialStateVersionForPreemption
+		if restoreErr := s.restoreState(initialStateVersion); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		} else {
+			s.stateVersionForPreemption = initialStateVersionForPreemption
+		}
 	} else {
 		// invalidate preemptions done within the transaction
 		s.stateVersionForPreemption++
@@ -280,7 +326,9 @@ func (s *ClusterSnapshot) schedulePods(ctx context.Context, pods iter.Seq[*v1.Po
 
 	defer func() {
 		if err != nil || opts.DryRun {
-			s.undoLog.restoreState(initialStateVersion)
+			if restoreErr := s.restoreState(initialStateVersion); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
 		}
 		if initialStateVersion != s.undoLog.stateVersion {
 			s.stateVersionForPreemption++
@@ -319,7 +367,7 @@ func (s *ClusterSnapshot) schedulePods(ctx context.Context, pods iter.Seq[*v1.Po
 		}
 
 		if revertFn != nil {
-			s.undoLog.registerOperation(revertFn)
+			s.undoLog.registerOperation(s.undoAssume(pod, res.SelectedNodeName, revertFn))
 		}
 		result = append(result, res)
 
@@ -362,7 +410,9 @@ func (s *ClusterSnapshot) PreemptPods(ctx context.Context, pods []*v1.Pod) (_ *U
 
 	defer func() {
 		if err != nil {
-			s.undoLog.restoreState(initialStateVersion)
+			if restoreErr := s.restoreState(initialStateVersion); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
 		}
 	}()
 
@@ -371,6 +421,8 @@ func (s *ClusterSnapshot) PreemptPods(ctx context.Context, pods []*v1.Pod) (_ *U
 	unpreemptFns := []func() error{}
 
 	for _, pod := range pods {
+		// The caller may change its pod before this one is put back.
+		pod = pod.DeepCopy()
 		revertFn, err := removePodFromNode(ctx, mutatingSnapshot, pod)
 		if err != nil {
 			return nil, fmt.Errorf("failed to unreserve and forget pod %s: %w", klog.KObj(pod), err)
@@ -488,20 +540,30 @@ func (s *ClusterSnapshot) ScheduleWorkload(ctx context.Context, pods []*v1.Pod, 
 	}
 
 	initialStateVersion := s.undoLog.stateVersion
-	var unscheduledPodsRevertFns map[types.UID]func()
+	var unscheduledPodsRevertFns map[types.UID]func() error
 
 	defer func() {
-		if !result.Status.IsSuccess() || opts.DryRun {
-			s.undoLog.restoreState(initialStateVersion)
-		} else {
+		if result.Status.IsSuccess() && !opts.DryRun {
 			for _, r := range result.PodResults {
 				if r.SelectedNodeName != "" && r.Pod != nil {
-					r.Pod.Spec.NodeName = r.SelectedNodeName
 					delete(unscheduledPodsRevertFns, r.Pod.UID)
 				}
 			}
 			for _, revertUnscheduledPod := range unscheduledPodsRevertFns {
-				revertUnscheduledPod()
+				if err := revertUnscheduledPod(); err != nil {
+					result = WorkloadSchedulingResult{Status: fwk.AsStatus(err)}
+				}
+			}
+		}
+		if !result.Status.IsSuccess() || opts.DryRun {
+			if err := s.restoreState(initialStateVersion); err != nil {
+				result = WorkloadSchedulingResult{Status: fwk.AsStatus(errors.Join(result.Status.AsError(), err))}
+			}
+		} else {
+			for _, r := range result.PodResults {
+				if r.SelectedNodeName != "" && r.Pod != nil {
+					r.Pod.Spec.NodeName = r.SelectedNodeName
+				}
 			}
 		}
 		if initialStateVersion != s.undoLog.stateVersion {
@@ -589,9 +651,8 @@ func (s *ClusterSnapshot) ScheduleWorkload(ctx context.Context, pods []*v1.Pod, 
 // addUnscheduledPodGroupMembers adds a copy of each pod to its pod group state as an unscheduled member.
 // For each pod, a revert function is created and registered in the undo log, and returned so that
 // ScheduleWorkload can remove only the pods that weren't scheduled.
-func (s *ClusterSnapshot) addUnscheduledPodGroupMembers(ctx context.Context, pods []*v1.Pod) (map[types.UID]func(), error) {
-	logger := klog.FromContext(ctx)
-	unscheduledPodsRevertFns := make(map[types.UID]func(), len(pods))
+func (s *ClusterSnapshot) addUnscheduledPodGroupMembers(ctx context.Context, pods []*v1.Pod) (map[types.UID]func() error, error) {
+	unscheduledPodsRevertFns := make(map[types.UID]func() error, len(pods))
 	for _, pod := range pods {
 		// Store a copy, since the pod group state keeps it by reference and the input pod changes on success.
 		podCopy := pod.DeepCopy()
@@ -603,14 +664,15 @@ func (s *ClusterSnapshot) addUnscheduledPodGroupMembers(ctx context.Context, pod
 		// revertFn may run twice: from ScheduleWorkload for pods that weren't scheduled, and later from the
 		// undo log (ResetMutations or a reverted Transaction). If the pod is already removed, the second call is a no-op.
 		podRemoved := false
-		revertFn := func() {
+		revertFn := func() error {
 			if podRemoved {
-				return
+				return nil
+			}
+			if err := s.schedulerSnapshot.RemovePodGroupMember(podCopy); err != nil {
+				return fmt.Errorf("failed to remove pod group member %s during state revert: %w", klog.KObj(podCopy), err)
 			}
 			podRemoved = true
-			if err := s.schedulerSnapshot.RemovePodGroupMember(podCopy); err != nil {
-				logger.Error(err, "Failed to remove pod group member during state revert", "pod", klog.KObj(podCopy))
-			}
+			return nil
 		}
 		unscheduledPodsRevertFns[podCopy.UID] = revertFn
 		s.undoLog.registerOperation(revertFn)
@@ -673,7 +735,7 @@ func (s *ClusterSnapshot) scheduleWorkloadWithoutPreemption(
 					scheduler.ScheduleResult{SuggestedHost: pRes.GetNodeName()},
 				)
 				if revertFn != nil {
-					s.undoLog.registerOperation(revertFn)
+					s.undoLog.registerOperation(s.undoAssume(qpi.Pod, pRes.GetNodeName(), revertFn))
 				}
 				if !assumeStatus.IsSuccess() {
 					// RunRootSchedulingAlgorithm already assumed and reserved these same pods
@@ -682,9 +744,9 @@ func (s *ClusterSnapshot) scheduleWorkloadWithoutPreemption(
 					// PodGroupSchedulingAlgorithm, or context cancellation. Roll back earlier
 					// pods and return Error so ScheduleWorkload does not enter preemption passes
 					// with partial state.
-					s.undoLog.restoreState(beforeAssumeVersion)
+					err := fmt.Errorf("failed to assume and reserve pod %s: %w", klog.KObj(qpi.Pod), assumeStatus.AsError())
 					return WorkloadSchedulingResult{
-						Status: fwk.AsStatus(fmt.Errorf("failed to assume and reserve pod %s: %w", klog.KObj(qpi.Pod), assumeStatus.AsError())),
+						Status: fwk.AsStatus(errors.Join(err, s.restoreState(beforeAssumeVersion))),
 					}
 				}
 			}
@@ -942,11 +1004,11 @@ func (s *ClusterSnapshot) AddPodGroup(ctx context.Context, pg *schedulingv1beta1
 	if err := s.schedulerSnapshot.AddGenericPodGroup(gpg); err != nil {
 		return err
 	}
-	logger := klog.FromContext(ctx)
-	s.undoLog.registerOperation(func() {
+	s.undoLog.registerOperation(func() error {
 		if err := s.schedulerSnapshot.RemoveGenericPodGroup(gpg); err != nil {
-			logger.Error(err, "failed to remove pod group during state revert", "podGroup", klog.KObj(pgCopy))
+			return fmt.Errorf("failed to remove pod group %s during state revert: %w", klog.KObj(pgCopy), err)
 		}
+		return nil
 	})
 	s.stateVersionForPreemption++
 	return nil
@@ -966,11 +1028,11 @@ func (s *ClusterSnapshot) RemovePodGroup(ctx context.Context, pg *schedulingv1be
 		return err
 	}
 	removedPG := existingPG.DeepCopy()
-	logger := klog.FromContext(ctx)
-	s.undoLog.registerOperation(func() {
+	s.undoLog.registerOperation(func() error {
 		if err := s.schedulerSnapshot.AddGenericPodGroup(fwk.NewGenericPodGroup(removedPG)); err != nil {
-			logger.Error(err, "failed to restore pod group during state revert", "podGroup", klog.KObj(removedPG))
+			return fmt.Errorf("failed to restore pod group %s during state revert: %w", klog.KObj(removedPG), err)
 		}
+		return nil
 	})
 	s.stateVersionForPreemption++
 	return nil
@@ -990,11 +1052,11 @@ func (s *ClusterSnapshot) AddCompositePodGroup(ctx context.Context, cpg *schedul
 	if err := s.schedulerSnapshot.AddGenericPodGroup(gpg); err != nil {
 		return err
 	}
-	logger := klog.FromContext(ctx)
-	s.undoLog.registerOperation(func() {
+	s.undoLog.registerOperation(func() error {
 		if err := s.schedulerSnapshot.RemoveGenericPodGroup(gpg); err != nil {
-			logger.Error(err, "failed to remove composite pod group during state revert", "compositePodGroup", klog.KObj(cpgCopy))
+			return fmt.Errorf("failed to remove composite pod group %s during state revert: %w", klog.KObj(cpgCopy), err)
 		}
+		return nil
 	})
 	s.stateVersionForPreemption++
 	return nil
@@ -1014,11 +1076,11 @@ func (s *ClusterSnapshot) RemoveCompositePodGroup(ctx context.Context, cpg *sche
 		return err
 	}
 	removedCPG := existingCPG.DeepCopy()
-	logger := klog.FromContext(ctx)
-	s.undoLog.registerOperation(func() {
+	s.undoLog.registerOperation(func() error {
 		if err := s.schedulerSnapshot.AddGenericPodGroup(fwk.NewGenericCompositePodGroup(removedCPG)); err != nil {
-			logger.Error(err, "failed to restore composite pod group during state revert", "compositePodGroup", klog.KObj(removedCPG))
+			return fmt.Errorf("failed to restore composite pod group %s during state revert: %w", klog.KObj(removedCPG), err)
 		}
+		return nil
 	})
 	s.stateVersionForPreemption++
 	return nil
